@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="panel">
+  <h2>Microphone — Device {{ device_id }}</h2>
+  <form hx-post="/ui/api/devices/{{ device_id }}/commands"
+        hx-target="#mic-status" hx-swap="innerHTML" class="filterbar">
+    <input type="text" name="command"
+           value='{"cmd":"mic_stream","args":{"op":"start"}}' />
+    <button class="btn" type="submit">Start Stream</button>
+  </form>
+  <div id="mic-status"></div>
+  <div class="viewer">
+    <p>PCM audio (16 kHz mono) is played through the Web Audio API.</p>
+  </div>
+</div>
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<script src="{{ url_for('dashboard.static', filename='js/streaming.js') }}"></script>
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+  initMicStream("{{ device_id }}");
+});
+</script>
+{% endblock %}

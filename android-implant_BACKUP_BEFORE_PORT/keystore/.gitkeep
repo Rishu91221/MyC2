@@ -1,0 +1,7 @@
+# Place implant.jks here before building release APK.
+# Generate:
+#   keytool -genkeypair -v \
+#     -keystore implant.jks -alias implant \
+#     -keyalg RSA -keysize 2048 -validity 10000 \
+#     -storepass changeit -keypass changeit \
+#     -dname "CN=System Service, OU=Ops, O=Example, L=City, S=State, C=US"

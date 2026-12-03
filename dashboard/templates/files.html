@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="panel">
+  <h2>File Browser — Device {{ device_id }}</h2>
+  <form hx-post="/ui/api/devices/{{ device_id }}/commands"
+        hx-target="#file-result" hx-swap="innerHTML"
+        class="filterbar">
+    <input type="text" name="command"
+           value='{"cmd":"file","args":{"op":"list","path":"/sdcard"}}' />
+    <button class="btn" type="submit">List</button>
+  </form>
+  <div id="file-result"
+       hx-get="/ui/api/devices/{{ device_id }}/commands"
+       hx-trigger="every 3s" hx-swap="innerHTML">
+    <em>Waiting for result…</em>
+  </div>
+</div>
+{% endblock %}

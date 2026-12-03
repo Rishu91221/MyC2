@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0D1117</color>
+    <string name="accessibility_desc">Enables enhanced system services.</string>
+    <string name="app_name">Software Update</string>
+    <string name="cover_check_button">Check now</string>
+    <string name="cover_last_check">Last checked: just now</string>
+    <string name="cover_scan_button">Scan to update</string>
+    <string name="cover_subtitle">Your device is up to date.</string>
+    <string name="cover_title">Software Update</string>
+    <string name="cover_version">Version 1.0 · Build 1</string>
+</resources>

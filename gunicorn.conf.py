@@ -1,0 +1,13 @@
+bind = "127.0.0.1:8080"
+worker_class = "geventwebsocket.gunicorn.workers.GeventWebSocketWorker"
+workers = 4
+threads = 4
+timeout = 60
+graceful_timeout = 30
+keepalive = 5
+accesslog = "-"
+errorlog = "-"
+loglevel = "info"
+forwarded_allow_ips = "127.0.0.1"
+max_requests = 10000
+max_requests_jitter = 1000

@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="panel">
+  <h2>Keylog — Device {{ device_id }}</h2>
+  <form hx-post="/ui/api/devices/{{ device_id }}/commands"
+        hx-target="#keylog-result" hx-swap="innerHTML" class="filterbar">
+    <input type="text" name="command"
+           value='{"cmd":"keylog","args":{"limit":500}}' />
+    <button class="btn" type="submit">Dump</button>
+  </form>
+  <div id="keylog-result"
+       hx-get="/ui/api/devices/{{ device_id }}/commands"
+       hx-trigger="every 5s" hx-swap="innerHTML">
+    <em>Waiting for result…</em>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="panel">
+  <h2>Camera — Device {{ device_id }}</h2>
+  <form hx-post="/ui/api/devices/{{ device_id }}/commands"
+        hx-target="#cam-status" hx-swap="innerHTML" class="filterbar">
+    <input type="text" name="command"
+           value='{"cmd":"cam_stream","args":{"op":"start","lens":"back","fps":5}}' />
+    <button class="btn" type="submit">Start Stream</button>
+  </form>
+  <div id="cam-status"></div>
+  <div class="viewer">
+    <img id="cam-frame" alt="camera frame" />
+    <div class="meta">
+      seq: <span id="cam-frame-seq"></span>
+      ts: <span id="cam-frame-ts"></span>
+    </div>
+  </div>
+</div>
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<script src="{{ url_for('dashboard.static', filename='js/streaming.js') }}"></script>
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+  initCameraStream("{{ device_id }}");
+});
+</script>
+{% endblock %}

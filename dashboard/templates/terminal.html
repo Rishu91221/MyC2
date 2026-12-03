@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Terminal — {{ device.id }}{% endblock %}
+{% block content %}
+<h1>Terminal <span class="mono">{{ device.id }}</span></h1>
+<div id="terminal"></div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('dashboard.static', filename='js/terminal.js') }}"></script>
+<script>
+window.__DEVICE__ = "{{ device.id }}";
+initTerminal("{{ device.id }}");
+</script>
+{% endblock %}

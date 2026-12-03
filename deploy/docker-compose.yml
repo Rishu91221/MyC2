@@ -1,0 +1,139 @@
+version: "3.9"
+
+x-common: &common
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "5"
+  networks:
+    - c2net
+
+services:
+  postgres:
+    <<: *common
+    image: postgres:16.3-alpine
+    container_name: c2-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  redis:
+    <<: *common
+    image: redis:7.2-alpine
+    container_name: c2-redis
+    command: >
+      redis-server /etc/redis/redis.conf
+      --requirepass ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+      - ./redis/redis.conf:/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "127.0.0.1:6379:6379"
+
+  app:
+    <<: *common
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.app
+    image: c2-app:latest
+    container_name: c2-app
+    env_file: .env.prod
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - chunks_data:/var/lib/c2/chunks
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  worker:
+    <<: *common
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker
+    image: c2-worker:latest
+    container_name: c2-worker
+    env_file: .env.prod
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - chunks_data:/var/lib/c2/chunks
+
+  beat:
+    <<: *common
+    image: c2-worker:latest
+    container_name: c2-beat
+    env_file: .env.prod
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: >
+      celery -A celery_app.celery_app beat
+      --loglevel=info
+      --schedule=/var/lib/c2/celerybeat-schedule
+
+  nginx:
+    <<: *common
+    image: nginx:1.27-alpine
+    container_name: c2-nginx
+    depends_on:
+      - app
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./nginx/snippets:/etc/nginx/snippets:ro
+      - ./certbot/conf:/etc/letsencrypt:ro
+      - ./certbot/www:/var/www/certbot:ro
+    ports:
+      - "80:80"
+      - "443:443"
+
+  certbot:
+    <<: *common
+    image: certbot/certbot:latest
+    container_name: c2-certbot
+    volumes:
+      - ./certbot/conf:/etc/letsencrypt
+      - ./certbot/www:/var/www/certbot
+      - ./certbot/cli.ini:/etc/letsencrypt/cli.ini:ro
+    entrypoint: >
+      sh -c "trap exit TERM;
+             while :; do
+               certbot renew --webroot -w /var/www/certbot --quiet;
+               sleep 12h & wait $${!};
+             done"
+
+volumes:
+  postgres_data:
+  redis_data:
+  chunks_data:
+
+networks:
+  c2net:
+    driver: bridge

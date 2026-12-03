@@ -1,0 +1,37 @@
+com.c2.implant.app-room-ktx-2.5.0-0 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\00d268c57b91a27eccb0ac14ccd14f3c\transformed\room-ktx-2.5.0\res
+com.c2.implant.app-lifecycle-runtime-2.6.2-1 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\0a1fc4d552e1f869d7ad0101009f5bf8\transformed\lifecycle-runtime-2.6.2\res
+com.c2.implant.app-appcompat-1.7.0-2 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\0dfdabfaeed2424eb294fda6d3bfcf11\transformed\appcompat-1.7.0\res
+com.c2.implant.app-core-1.13.1-3 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\16c1a9765e361675519feefd9d5c711c\transformed\core-1.13.1\res
+com.c2.implant.app-room-runtime-2.5.0-4 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\3395bc86182e036a1bc4b802c8a0a118\transformed\room-runtime-2.5.0\res
+com.c2.implant.app-lifecycle-service-2.6.2-5 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\36fb9e4d609bd6e8509993a2f6eda43b\transformed\lifecycle-service-2.6.2\res
+com.c2.implant.app-sqlite-framework-2.3.0-6 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\472c432214cb71db5000e7b1837be0a7\transformed\sqlite-framework-2.3.0\res
+com.c2.implant.app-profileinstaller-1.3.1-7 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\62659354fb75a8e85c0bc14e00b23269\transformed\profileinstaller-1.3.1\res
+com.c2.implant.app-work-runtime-ktx-2.9.0-8 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\6677f824bf6b951bd9070b80f3d6ac36\transformed\work-runtime-ktx-2.9.0\res
+com.c2.implant.app-emoji2-views-helper-1.3.0-9 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\6ca1c75a9c89bbc0134f036d76a1dff3\transformed\emoji2-views-helper-1.3.0\res
+com.c2.implant.app-emoji2-1.3.0-10 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\84424870af9d25082f1ad6a4bd72ed3f\transformed\emoji2-1.3.0\res
+com.c2.implant.app-startup-runtime-1.1.1-11 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\883f37da32b573a78ecc41868f18f25c\transformed\startup-runtime-1.1.1\res
+com.c2.implant.app-activity-1.7.0-12 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\89ae5d38cb486c6dec0503ac8eb810b1\transformed\activity-1.7.0\res
+com.c2.implant.app-core-common-2.0.3-13 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\900bdb303ac7c4bd3599b787357b8238\transformed\core-common-2.0.3\res
+com.c2.implant.app-lifecycle-viewmodel-savedstate-2.6.2-14 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\969cc4ae40aca6b2d9499a592b1a0521\transformed\lifecycle-viewmodel-savedstate-2.6.2\res
+com.c2.implant.app-appcompat-resources-1.7.0-15 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\9da6365430396ce493b8e39d8fd5a871\transformed\appcompat-resources-1.7.0\res
+com.c2.implant.app-lifecycle-viewmodel-2.6.2-16 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\b44a200d40e9d7d29124fc0ba01f96c3\transformed\lifecycle-viewmodel-2.6.2\res
+com.c2.implant.app-play-services-basement-18.4.0-17 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\b98a053e53bdc0014862d8843250d6bb\transformed\play-services-basement-18.4.0\res
+com.c2.implant.app-core-ktx-1.13.1-18 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\c599791a8627368528ac0b4cb5137e93\transformed\core-ktx-1.13.1\res
+com.c2.implant.app-lifecycle-livedata-core-2.6.2-19 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\cf018efe0085e149cc874f885b5fe9bd\transformed\lifecycle-livedata-core-2.6.2\res
+com.c2.implant.app-lifecycle-livedata-2.6.2-20 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\cf63dbf352ae5c849e195bddcbde52ef\transformed\lifecycle-livedata-2.6.2\res
+com.c2.implant.app-core-runtime-2.2.0-21 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\d33847ab19f59b154fa1c0b55937685b\transformed\core-runtime-2.2.0\res
+com.c2.implant.app-work-runtime-2.9.0-22 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\d35da45552218a733b9f0af3f980c90d\transformed\work-runtime-2.9.0\res
+com.c2.implant.app-savedstate-1.2.1-23 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\d6007ceeb1714c971465ceafb4790d58\transformed\savedstate-1.2.1\res
+com.c2.implant.app-play-services-base-18.5.0-24 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\d900c48e090ac4a584fccc644ee7cd42\transformed\play-services-base-18.5.0\res
+com.c2.implant.app-lifecycle-process-2.6.2-25 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\d92e758d581ed7099e89ad0b21e5de93\transformed\lifecycle-process-2.6.2\res
+com.c2.implant.app-sqlite-2.3.0-26 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\e16686cf93f81f555cbcb6d3bc654227\transformed\sqlite-2.3.0\res
+com.c2.implant.app-zxing-android-embedded-4.3.0-27 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\e576515f1aff591d571a9f6d52270aa8\transformed\zxing-android-embedded-4.3.0\res
+com.c2.implant.app-fragment-1.5.4-28 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\f2821e496ee51298a3bbf3e2e5539d13\transformed\fragment-1.5.4\res
+com.c2.implant.app-annotation-experimental-1.4.0-29 C:\Users\Hrishabh's Device\.gradle\caches\transforms-4\fa3ce85109ea63d2e47a43b14d4a30ee\transformed\annotation-experimental-1.4.0\res
+com.c2.implant.app-pngs-30 C:\c2\android-implant\app\build\generated\res\pngs\release
+com.c2.implant.app-resValues-31 C:\c2\android-implant\app\build\generated\res\resValues\release
+com.c2.implant.app-packageReleaseResources-32 C:\c2\android-implant\app\build\intermediates\incremental\release\packageReleaseResources\merged.dir
+com.c2.implant.app-packageReleaseResources-33 C:\c2\android-implant\app\build\intermediates\incremental\release\packageReleaseResources\stripped.dir
+com.c2.implant.app-release-34 C:\c2\android-implant\app\build\intermediates\merged_res\release\mergeReleaseResources
+com.c2.implant.app-main-35 C:\c2\android-implant\app\src\main\res
+com.c2.implant.app-release-36 C:\c2\android-implant\app\src\release\res

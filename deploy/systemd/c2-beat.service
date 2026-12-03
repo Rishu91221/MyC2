@@ -1,0 +1,18 @@
+[Unit]
+Description=C2 Celery Beat
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/c2
+EnvironmentFile=/opt/c2/deploy/.env.prod
+ExecStart=/usr/bin/docker compose -f deploy/docker-compose.yml \
+    -f deploy/docker-compose.prod.yml up -d beat
+ExecStop=/usr/bin/docker compose -f deploy/docker-compose.yml \
+    -f deploy/docker-compose.prod.yml stop beat
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

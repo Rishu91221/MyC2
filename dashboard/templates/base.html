@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}C2 Console{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('dashboard.static', filename='css/dashboard.css') }}">
+<script src="https://unpkg.com/htmx.org@1.9.12"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">C2 Console</div>
+  <nav>
+    <a href="{{ url_for('dashboard.dashboard') }}">Overview</a>
+    <a href="{{ url_for('dashboard.devices') }}">Devices</a>
+    <a href="{{ url_for('dashboard.commands') }}">Commands</a>
+    <a href="{{ url_for('dashboard.loot') }}">Loot</a>
+    <a href="{{ url_for('dashboard.map_view') }}">Map</a>
+    {% if g.operator and g.operator.role == 'admin' %}
+    <a href="{{ url_for('dashboard.audit') }}">Audit</a>
+    <a href="{{ url_for('dashboard.operators') }}">Operators</a>
+    <a href="{{ url_for('dashboard.deadman') }}">Dead-man</a>
+    {% endif %}
+  </nav>
+  <div class="user">
+    {% if g.operator %}
+      <span>{{ g.operator.username }} ({{ g.operator.role }})</span>
+      <a href="{{ url_for('dashboard.logout') }}">logout</a>
+    {% endif %}
+  </div>
+</header>
+<main class="container">
+{% block content %}{% endblock %}
+</main>
+<footer class="footer">
+  <span>Region: {{ config.REGION }}</span>
+  <span id="clock"></span>
+</footer>
+<script src="{{ url_for('dashboard.static', filename='js/dashboard.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

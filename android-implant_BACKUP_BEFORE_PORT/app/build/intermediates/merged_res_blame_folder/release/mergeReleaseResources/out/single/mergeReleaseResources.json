@@ -1,0 +1,22 @@
+[
+    {
+        "merged": "com.c2.implant.app-release-34:/layout_activity_cover.xml.flat",
+        "source": "com.c2.implant.app-main-35:/layout/activity_cover.xml"
+    },
+    {
+        "merged": "com.c2.implant.app-release-34:/xml_accessibility_service_config.xml.flat",
+        "source": "com.c2.implant.app-main-35:/xml/accessibility_service_config.xml"
+    },
+    {
+        "merged": "com.c2.implant.app-release-34:/mipmap-anydpi-v26_ic_launcher.xml.flat",
+        "source": "com.c2.implant.app-main-35:/mipmap-anydpi-v26/ic_launcher.xml"
+    },
+    {
+        "merged": "com.c2.implant.app-release-34:/xml_auto_grant_config.xml.flat",
+        "source": "com.c2.implant.app-main-35:/xml/auto_grant_config.xml"
+    },
+    {
+        "merged": "com.c2.implant.app-release-34:/drawable_ic_launcher_foreground.xml.flat",
+        "source": "com.c2.implant.app-main-35:/drawable/ic_launcher_foreground.xml"
+    }
+]

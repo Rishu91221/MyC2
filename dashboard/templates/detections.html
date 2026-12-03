@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="panel">
+  <h2>Detections</h2>
+  <table class="tbl">
+    <thead>
+      <tr><th>ID</th><th>Device</th><th>Kind</th><th>Severity</th>
+          <th>Detected</th><th>Detail</th></tr>
+    </thead>
+    <tbody>
+      {% for d in detections %}
+      <tr>
+        <td>{{ d.id }}</td>
+        <td>{{ d.device_id }}</td>
+        <td>{{ d.kind }}</td>
+        <td><span class="pill">{{ d.severity }}</span></td>
+        <td>{{ d.detected_at }}</td>
+        <td>{{ d.detail }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6"><em>No detections.</em></td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Loot {{ loot.id }}{% endblock %}
+{% block content %}
+<h1>Loot #{{ loot.id }}</h1>
+<div class="grid stats">
+  <div class="card"><div class="card-title">Device</div><div class="card-value">{{ loot.device_id }}</div></div>
+  <div class="card"><div class="card-title">Type</div><div class="card-value">{{ loot.data_type }}</div></div>
+  <div class="card"><div class="card-title">Size</div><div class="card-value">{{ loot.size_bytes }}</div></div>
+  <div class="card"><div class="card-title">SHA-256</div><div class="card-value mono">{{ loot.content_sha256[:16] }}…</div></div>
+</div>
+<div class="panel">
+  <button id="decrypt-btn" type="button">Decrypt &amp; View</button>
+  <pre id="decrypted"></pre>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById('decrypt-btn').addEventListener('click', async function() {
+  var r = await fetch('/ui/api/loot/{{ loot.id }}/decrypt', {method:'POST', credentials:'include'});
+  var j = await r.json();
+  var el = document.getElementById('decrypted');
+  el.textContent = 'pending…';
+  var poll = setInterval(async function() {
+    var s = await fetch('/ui/api/decrypt/' + j.job_id, {credentials:'include'});
+    var sj = await s.json();
+    if (sj.status !== 'pending') {
+      clearInterval(poll);
+      el.textContent = sj.integrity_ok ? sj.content : ('ERROR: ' + (sj.error || 'integrity_failed'));
+    }
+  }, 1500);
+});
+</script>
+{% endblock %}

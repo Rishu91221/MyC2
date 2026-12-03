@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Search Loot{% endblock %}
+
+{% block content %}
+<h1>Search Loot</h1>
+
+<div class="panel">
+    <div style="display: flex; gap: 10px; margin-bottom: 20px;">
+        <input type="text" id="search-input" placeholder="Search by type, content, or device ID..." style="flex: 1; padding: 10px; background: #0b0d11; color: #e6e6e6; border: 1px solid #262b33; border-radius: 6px;" autofocus>
+        <button id="search-btn" style="padding: 10px 20px; background: #4c8bf5; color: #fff; border: none; border-radius: 6px; cursor: pointer;">Search</button>
+    </div>
+    <div id="search-results">
+        <p class="empty">Enter a search term above.</p>
+    </div>
+</div>
+
+<script>
+document.getElementById('search-btn').addEventListener('click', function() {
+    var q = document.getElementById('search-input').value.trim();
+    if (!q) return;
+    
+    var container = document.getElementById('search-results');
+    container.innerHTML = '<p class="empty">Searching...</p>';
+    
+    fetch('/ui/api/search?q=' + encodeURIComponent(q), { credentials: 'include' })
+        .then(function(r) { return r.json(); })
+        .then(function(j) {
+            if (!j.results || j.results.length === 0) {
+                container.innerHTML = '<p class="empty">No results found.</p>';
+                return;
+            }
+            
+            var html = '<table class="tbl"><thead><tr><th>ID</th><th>Device</th><th>Type</th><th>Size</th><th>Time</th></tr></thead><tbody>';
+            j.results.forEach(function(r) {
+                html += '<tr>';
+                html += '<td><a href="/ui/loot/' + r.id + '">' + r.id + '</a></td>';
+                html += '<td>' + r.device_id + '</td>';
+                html += '<td><span class="pill delivered">' + r.data_type + '</span></td>';
+                html += '<td>' + r.size + ' bytes</td>';
+                html += '<td>' + (r.timestamp ? new Date(r.timestamp).toLocaleString() : 'N/A') + '</td>';
+                html += '</tr>';
+            });
+            html += '</tbody></table>';
+            container.innerHTML = html;
+        })
+        .catch(function(e) {
+            container.innerHTML = '<p class="error">Error: ' + e + '</p>';
+        });
+});
+
+// Allow Enter key to trigger search
+document.getElementById('search-input').addEventListener('keypress', function(e) {
+    if (e.key === 'Enter') {
+        document.getElementById('search-btn').click();
+    }
+});
+</script>
+{% endblock %}

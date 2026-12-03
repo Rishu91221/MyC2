@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}Audit{% endblock %}
+{% block content %}
+<h1>Audit Log</h1>
+<form method="get" class="filterbar">
+  <input name="actor" placeholder="actor" value="{{ actor or '' }}">
+  <input name="action" placeholder="action" value="{{ action or '' }}">
+  <button type="submit">Filter</button>
+  <button id="anchor-btn" type="button">Anchor Now</button>
+</form>
+<table class="tbl">
+  <thead><tr><th>Time</th><th>Actor</th><th>Type</th><th>Action</th><th>Target</th><th>Outcome</th><th>Detail</th><th>Request</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr>
+      <td>{{ r.timestamp }}</td>
+      <td>{{ r.actor }}</td>
+      <td>{{ r.actor_type }}</td>
+      <td>{{ r.action }}</td>
+      <td>{{ r.target or '' }}</td>
+      <td><span class="pill {{ r.outcome }}">{{ r.outcome }}</span></td>
+      <td>{{ r.detail or '' }}</td>
+      <td class="mono">{{ (r.request_id or '')[:8] }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="8" class="empty">No audit entries</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<h2>Anchors</h2>
+<table class="tbl">
+  <thead><tr><th>ID</th><th>Entry max</th><th>Root</th><th>Created</th></tr></thead>
+  <tbody>
+  {% for a in anchors %}
+    <tr>
+      <td>{{ a.id }}</td>
+      <td>{{ a.entry_id_max }}</td>
+      <td class="mono">{{ a.root_hex[:24] }}…</td>
+      <td>{{ a.created_at }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="4" class="empty">No anchors</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById('anchor-btn').addEventListener('click', async function() {
+  var r = await fetch('/ui/api/audit/anchor', {method:'POST', credentials:'include'});
+  alert(JSON.stringify(await r.json()));
+});
+</script>
+{% endblock %}

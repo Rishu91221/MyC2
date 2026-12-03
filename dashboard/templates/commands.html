@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Commands{% endblock %}
+{% block content %}
+<h1>Commands</h1>
+<form method="get" class="filterbar">
+  <input type="text" name="device_id" placeholder="Device id" value="{{ device_id or '' }}">
+  <select name="status">
+    <option value="">All</option>
+    {% for s in ['queued','delivered','acked'] %}
+      <option value="{{ s }}" {% if status == s %}selected{% endif %}>{{ s }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit">Filter</button>
+</form>
+<div hx-get="{{ url_for('dashboard.hx_commands') }}?device_id={{ device_id or '' }}"
+     hx-trigger="every 4s"
+     hx-swap="innerHTML">
+  {% include "partials/command_row.html" %}
+</div>
+{% endblock %}

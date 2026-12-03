@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Token {{ token.id }}{% endblock %}
+{% block content %}
+<h1>Provisioning Token #{{ token.id }}</h1>
+<div class="panel">
+  <p><strong>Device:</strong> {{ token.device_id }}</p>
+  <p><strong>Created:</strong> {{ token.created_at }}</p>
+  <p><strong>Expires:</strong> {{ token.expires_at }}</p>
+  <p><strong>Consumed:</strong> {{ token.consumed_at or '—' }}</p>
+  <p><strong>URL:</strong> <a href="{{ url }}">{{ url }}</a></p>
+</div>
+{% if not token.consumed_at %}
+<div class="panel">
+  <img src="/provision/{{ token.token }}/qr.png" alt="QR" style="background:#fff;padding:8px;">
+</div>
+{% endif %}
+{% endblock %}

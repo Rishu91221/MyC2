@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Overview{% endblock %}
+{% block content %}
+<h1>Overview</h1>
+<div class="grid stats">
+  <div class="card">
+    <div class="card-title">Devices online</div>
+    <div class="card-value">{{ stats.devices_online }}</div>
+    <div class="card-sub">of {{ stats.devices_total }} total</div>
+  </div>
+  <div class="card">
+    <div class="card-title">Loot items</div>
+    <div class="card-value">{{ stats.loot_total }}</div>
+    <div class="card-sub">{{ stats.loot_bytes }} bytes</div>
+  </div>
+  <div class="card">
+    <div class="card-title">Commands queued</div>
+    <div class="card-value">{{ stats.commands_queued }}</div>
+    <div class="card-sub">{{ stats.commands_inflight }} inflight</div>
+  </div>
+  <div class="card">
+    <div class="card-title">Decrypts pending</div>
+    <div class="card-value">{{ stats.decrypts_pending }}</div>
+    <div class="card-sub">{{ stats.chunks_open }} chunks open</div>
+  </div>
+</div>
+
+<section class="two-col">
+  <div class="panel">
+    <h2>Recent Loot</h2>
+    <table class="tbl">
+      <thead><tr><th>ID</th><th>Device</th><th>Type</th><th>Size</th><th>Time</th></tr></thead>
+      <tbody>
+      {% for l in recent_loot %}
+        <tr>
+          <td><a href="{{ url_for('dashboard.loot_detail', loot_id=l.id) }}">{{ l.id }}</a></td>
+          <td>{{ l.device_id }}</td>
+          <td>{{ l.data_type }}</td>
+          <td>{{ l.size_bytes }}</td>
+          <td>{{ l.timestamp }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5" class="empty">No loot yet</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="panel">
+    <h2>Recent Commands</h2>
+    <table class="tbl">
+      <thead><tr><th>Device</th><th>Status</th><th>Command</th><th>Time</th></tr></thead>
+      <tbody>
+      {% for c in recent_cmds %}
+        <tr>
+          <td>{{ c.device_id }}</td>
+          <td><span class="pill {{ c.status }}">{{ c.status }}</span></td>
+          <td class="mono">{{ c.command[:60] }}</td>
+          <td>{{ c.created_at }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="4" class="empty">No commands yet</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

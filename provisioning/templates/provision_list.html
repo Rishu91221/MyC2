@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Provisioning{% endblock %}
+{% block content %}
+<h1>Provisioning Tokens</h1>
+<div class="filterbar">
+  <a class="btn" href="{{ url_for('provisioning.provision_new') }}">New Device</a>
+  <a class="btn" href="{{ url_for('provisioning.provision_bulk') }}">Bulk Create</a>
+  <button id="purge-btn" type="button">Purge Expired</button>
+</div>
+<table class="tbl">
+  <thead>
+    <tr><th>ID</th><th>Device</th><th>Created</th><th>Expires</th>
+        <th>Consumed</th><th>By</th><th>Actions</th></tr>
+  </thead>
+  <tbody>
+  {% for t in tokens %}
+    <tr>
+      <td>{{ t.id }}</td>
+      <td class="mono">{{ t.device_id }}</td>
+      <td>{{ t.created_at }}</td>
+      <td>{{ t.expires_at }}</td>
+      <td>{{ t.consumed_at or '—' }}</td>
+      <td>{{ t.created_by or '' }}</td>
+      <td>
+        <a href="{{ url_for('provisioning.provision_show', tok_id=t.id) }}">view</a>
+        {% if not t.consumed_at %}
+        <button class="revoke-btn danger" type="button" data-id="{{ t.id }}">revoke</button>
+        {% endif %}
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="7" class="empty">No tokens</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}
+{% block scripts %}
+<script>
+document.querySelectorAll('.revoke-btn').forEach(function(b) {
+  b.addEventListener('click', async function() {
+    if (!confirm('Revoke this token?')) return;
+    await fetch('/ui/provision/' + b.dataset.id + '/revoke', {method:'POST', credentials:'include'});
+    location.reload();
+  });
+});
+document.getElementById('purge-btn').addEventListener('click', async function() {
+  var r = await fetch('/ui/provision/purge', {method:'POST', credentials:'include'});
+  alert(JSON.stringify(await r.json()));
+  location.reload();
+});
+</script>
+{% endblock %}

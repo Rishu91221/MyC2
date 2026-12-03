@@ -1,0 +1,16 @@
+<table class="tbl">
+<thead><tr><th>Time</th><th>Device</th><th>Status</th><th>Command</th><th>Result</th></tr></thead>
+<tbody>
+{% for c in commands %}
+  <tr>
+    <td>{{ c.created_at }}</td>
+    <td>{{ c.device_id }}</td>
+    <td><span class="pill {{ c.status }}">{{ c.status }}</span></td>
+    <td class="mono">{{ c.command[:80] }}</td>
+    <td class="mono">{{ (c.result_blob or '')[:120] }}</td>
+  </tr>
+{% else %}
+  <tr><td colspan="5" class="empty">No commands</td></tr>
+{% endfor %}
+</tbody>
+</table>

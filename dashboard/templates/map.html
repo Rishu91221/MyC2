@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Map{% endblock %}
+{% block content %}
+<h1>Device Locations</h1>
+<div id="map" style="height: 70vh;"></div>
+{% endblock %}
+{% block scripts %}
+<script>
+var map = L.map('map').setView([0, 0], 2);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19}).addTo(map);
+(async function() {
+  var r = await fetch('/ui/api/map/points', {credentials: 'include'});
+  var pts = await r.json();
+  for (var i = 0; i < pts.length; i++) {
+    var p = pts[i];
+    L.marker([0, 0]).addTo(map).bindPopup(p.device_id + '<br>' + p.time);
+  }
+})();
+</script>
+{% endblock %}

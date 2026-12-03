@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="panel">
+  <h2>Build APK</h2>
+  <form action="/ui/build/new" method="post" enctype="multipart/form-data"
+        class="filterbar">
+    <input type="text" name="device_id" placeholder="Device ID" />
+    <input type="text" name="app_name" placeholder="App name" value="Implant" />
+    <input type="text" name="package_name" placeholder="Package name"
+           value="com.c2.implant" />
+    <input type="file" name="icon" accept="image/*" />
+    <button class="btn" type="submit">Build</button>
+  </form>
+  <div id="build-status"><em>Submit the form to start a build.</em></div>
+</div>
+{% endblock %}

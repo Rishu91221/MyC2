@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Operators{% endblock %}
+{% block content %}
+<h1>Operators</h1>
+<table class="tbl">
+  <thead><tr><th>User</th><th>Role</th><th>Active</th><th>Created</th><th>Last used</th><th>Credentials</th></tr></thead>
+  <tbody>
+  {% for o in operators %}
+    <tr>
+      <td>{{ o.username }}</td>
+      <td>{{ o.role }}</td>
+      <td>{{ o.active }}</td>
+      <td>{{ o.created_at }}</td>
+      <td>{{ o.last_used_at }}</td>
+      <td>{{ credentials | selectattr('operator', 'equalto', o.username) | list | length }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="6" class="empty">No operators</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<h2>Registered Hardware Keys</h2>
+<table class="tbl">
+  <thead><tr><th>Operator</th><th>Name</th><th>Credential</th><th>Created</th><th>Last used</th></tr></thead>
+  <tbody>
+  {% for c in credentials %}
+    <tr>
+      <td>{{ c.operator }}</td>
+      <td>{{ c.name }}</td>
+      <td class="mono">{{ c.credential_id[:24] }}…</td>
+      <td>{{ c.created_at }}</td>
+      <td>{{ c.last_used_at or '' }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5" class="empty">No hardware keys registered</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

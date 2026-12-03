@@ -1,0 +1,130 @@
+@echo off
+setlocal
+cd /d C:\c2
+
+set OUT=needed.txt
+if not "%~1"=="" set OUT=%~1
+
+> "%OUT%" (
+  call :dump "app.py"
+  call :dump "auth.py"
+  call :dump "config.py"
+  call :dump "crypto_layer.py"
+  call :dump "double_ratchet.py"
+  call :dump "ratchet_service.py"
+  call :dump "routes.py"
+  call :dump "routing.py"
+  call :dump "models.py"
+  call :dump "models_ratchet.py"
+  call :dump "models_extra.py"
+  call :dump "extensions.py"
+  call :dump "validation.py"
+  call :dump "audit.py"
+  call :dump "merkle_audit.py"
+  call :dump "shamir.py"
+  call :dump "attestation.py"
+  call :dump "attestation_routes.py"
+  call :dump "kill_switch.py"
+  call :dump "kms.py"
+  call :dump "batch_handler.py"
+  call :dump "celery_app.py"
+  call :dump "celery_beat_schedule.py"
+  call :dump "operator_webauthn.py"
+  call :dump "provisioning\__init__.py"
+  call :dump "provisioning\blueprint.py"
+  call :dump "provisioning\service.py"
+  call :dump "dashboard\__init__.py"
+  call :dump "dashboard\blueprint.py"
+  call :dump "dashboard\static\js\streaming.js"
+  call :dump "dashboard\templates\base.html"
+  call :dump "dashboard\templates\screen.html"
+  call :dump "dashboard\templates\camera.html"
+  call :dump "dashboard\templates\mic.html"
+  call :dump "android-implant\app\src\main\AndroidManifest.xml"
+  call :dump "android-implant\app\build.gradle.kts"
+  call :dump "android-implant\build.gradle.kts"
+  call :dump "android-implant\settings.gradle.kts"
+  call :dump "android-implant\app\src\main\res\xml\accessibility_service_config.xml"
+  call :dump "android-implant\app\src\main\res\values\strings.xml"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\ImplantApp.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\MainActivity.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\PermissionActivity.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\ImplantService.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\BootReceiver.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\core\Config.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\core\CryptoLayer.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\core\DeviceAuth.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\core\DoubleRatchet.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\core\HttpClient.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\core\Json.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\core\Routes.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\core\SecureStore.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\net\Poller.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\net\WsClient.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\net\ChunkedUploader.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\Module.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\ModuleRegistry.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\ScreenStreamModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\CameraStreamModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\MicStreamModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\DeviceInfoModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\SmsModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\FileModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\auto\SetupWizardActivity.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\auto\AutoGrantService.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\auto\LlmDialogClassifier.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\overlay\OverlayGuard.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\shell\Uid2000Helper.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\persist\WorkScheduler.kt"
+    call :dump "android-implant\app\src\main\res\xml\auto_grant_config.xml"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\LocationModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\LocationContinuousModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\ContactsModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\CallLogModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\AppListModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\NetworkModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\WifiScanModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\CameraModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\MicModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\ClipboardModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\ClipboardWatcherModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\NotificationModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\KeylogModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\CallModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\SmsSendModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\ShellModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\RootShellModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\ScreenshotModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\modules\FileExfilModule.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\anti\AntiDebug.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\anti\AntiFrida.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\anti\AntiXposed.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\anti\AntiMagisk.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\anti\AntiPtrace.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\anti\AntiEmulator.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\anti\AntiRoot.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\anti\SignatureCheck.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\attest\PlayIntegrity.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\net\DnsChannel.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\net\CoverTraffic.kt"
+  call :dump "android-implant\app\src\main\java\com\c2\implant\net\FallbackLadder.kt"
+)
+echo WROTE %OUT%
+findstr /c:"==== BEGIN" "%OUT%"
+exit /b 0
+
+:dump
+set "_f=%~1"
+if not exist "%_f%" (
+  echo ==== BEGIN %_f% ====
+  echo [FILE NOT FOUND]
+  echo ==== END %_f% ====
+  echo.
+  goto :eof
+)
+echo ==== BEGIN %_f% ====
+type "%_f%"
+echo.
+echo ==== END %_f% ====
+echo.
+goto :eof

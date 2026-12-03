@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Provisioned {{ device_id }}{% endblock %}
+{% block content %}
+<h1>Device Provisioned</h1>
+<div class="panel">
+  <p><strong>Device ID:</strong> <span class="mono">{{ device_id }}</span></p>
+  <p><strong>PSK (shown once):</strong> <span class="mono">{{ psk }}</span></p>
+  <p><strong>Provisioning URL:</strong>
+    <a href="{{ url }}" target="_blank">{{ url }}</a></p>
+  <p><strong>Expires:</strong> {{ expires_at }}</p>
+</div>
+<div class="panel">
+  <h2>QR Code</h2>
+  <p>Have the implant scan this.</p>
+  <img src="/provision/{{ token }}/qr.png" alt="QR" style="background:#fff;padding:8px;">
+  <p><a href="/provision/{{ token }}/qr.svg" download>Download SVG</a></p>
+</div>
+<div class="panel">
+  <h2>Provisioning Blob</h2>
+  <pre id="blob"></pre>
+  <button id="load-blob" type="button">Load Blob</button>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById('load-blob').addEventListener('click', async function() {
+  var r = await fetch('/provision/{{ token }}', {credentials:'include'});
+  document.getElementById('blob').textContent = JSON.stringify(await r.json(), null, 2);
+});
+</script>
+{% endblock %}

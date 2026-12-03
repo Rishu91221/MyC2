@@ -1,0 +1,35 @@
+name: test
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          pip install pytest pytest-cov pytest-xdist locust
+      - name: Test
+        env:
+          C2_ENV: development
+          C2_MASTER_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          C2_ROUTE_SEED: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          C2_RATCHET_SEED: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          C2_AUDIT_SIGN_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          C2_DB_URI: sqlite:///./c2_test.db
+          C2_RATELIMIT_STORAGE: memory://
+          C2_REQUIRE_TLS: "0"
+          C2_DEADMAN_COMMITMENT: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+        run: pytest tests/ -v --cov=. --cov-report=xml -n auto
+      - name: Fuzz (2k iterations)
+        run: python -m tests.fuzz.fuzz_protocol --iterations 2000

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Bulk Provision{% endblock %}
+{% block content %}
+<h1>Bulk Provision</h1>
+<form id="bulk-form">
+  <label>Count <input name="count" type="number" min="1" max="500" value="10"></label>
+  <label>Prefix <input name="prefix" value="device_"></label>
+  <button type="submit">Create</button>
+</form>
+<pre id="bulk-out"></pre>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById('bulk-form').addEventListener('submit', async function(e) {
+  e.preventDefault();
+  var f = e.target;
+  var r = await fetch('/ui/provision/bulk', {
+    method: 'POST', credentials: 'include',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({count: +f.count.value, prefix: f.prefix.value})
+  });
+  document.getElementById('bulk-out').textContent = JSON.stringify(await r.json(), null, 2);
+});
+</script>
+{% endblock %}

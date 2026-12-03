@@ -1,0 +1,7 @@
+-keep class com.c2.implant.** { *; }
+-keep class org.bouncycastle.** { *; }
+-keep class kotlinx.serialization.** { *; }
+-keepattributes *Annotation*, InnerClasses, Signature, Exceptions
+-dontwarn org.bouncycastle.**
+-dontwarn okhttp3.**
+-dontwarn okio.**

@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Loot{% endblock %}
+{% block content %}
+<h1>Loot</h1>
+<form method="get" class="filterbar">
+  <input type="text" name="device_id" placeholder="Device id" value="{{ device_id or '' }}">
+  <input type="number" name="limit" min="1" max="{{ config.MAX_PAGE_SIZE }}" value="{{ limit }}">
+  <button type="submit">Filter</button>
+</form>
+<table class="tbl">
+  <thead><tr><th>ID</th><th>Device</th><th>Type</th><th>Size</th><th>Epoch</th><th>Compressed</th><th>Time</th></tr></thead>
+  <tbody>
+  {% for l in loot %}
+    <tr>
+      <td><a href="{{ url_for('dashboard.loot_detail', loot_id=l.id) }}">{{ l.id }}</a></td>
+      <td>{{ l.device_id }}</td>
+      <td>{{ l.data_type }}</td>
+      <td>{{ l.size_bytes }}</td>
+      <td>{{ l.dek_epoch }}</td>
+      <td>{{ l.compressed }}</td>
+      <td>{{ l.timestamp }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="7" class="empty">No loot</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if next_cursor %}
+  <a class="btn" href="?device_id={{ device_id or '' }}&limit={{ limit }}&cursor_ts={{ next_cursor.ts }}&cursor_id={{ next_cursor.id }}">Next page</a>
+{% endif %}
+{% endblock %}

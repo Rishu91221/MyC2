@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Devices{% endblock %}
+{% block content %}
+<h1>Devices</h1>
+<form method="get" class="filterbar">
+  <input type="text" name="q" placeholder="Search device id" value="{{ search or '' }}">
+  <select name="status">
+    <option value="">All statuses</option>
+    {% for s in ['active','offline','disabled','revoked'] %}
+      <option value="{{ s }}" {% if status == s %}selected{% endif %}>{{ s }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit">Filter</button>
+</form>
+<div id="device-table"
+     hx-get="{{ url_for('dashboard.hx_devices') }}"
+     hx-trigger="every 5s"
+     hx-swap="innerHTML">
+  {% include "partials/device_row.html" %}
+</div>
+{% endblock %}

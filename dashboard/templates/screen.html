@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="panel">
+  <h2>Screen — Device {{ device_id }}</h2>
+  <form hx-post="/ui/api/devices/{{ device_id }}/commands"
+        hx-target="#screen-status" hx-swap="innerHTML" class="filterbar">
+    <input type="text" name="command"
+           value='{"cmd":"screen_stream","args":{"op":"start","fps":3}}' />
+    <button class="btn" type="submit">Start Stream</button>
+  </form>
+  <div id="screen-status"></div>
+  <div class="viewer">
+    <img id="screen-frame" alt="screen frame" />
+    <div class="meta">
+      seq: <span id="screen-frame-seq"></span>
+      ts: <span id="screen-frame-ts"></span>
+    </div>
+  </div>
+</div>
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<script src="{{ url_for('dashboard.static', filename='js/streaming.js') }}"></script>
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+  initScreenStream("{{ device_id }}");
+});
+</script>
+{% endblock %}

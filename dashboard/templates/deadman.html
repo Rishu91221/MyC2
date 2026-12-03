@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Dead-man{% endblock %}
+{% block content %}
+<h1>Dead-man Switch</h1>
+<div class="grid stats">
+  <div class="card"><div class="card-title">Armed</div><div class="card-value">{{ state.armed if state else False }}</div></div>
+  <div class="card"><div class="card-title">Last heartbeat</div><div class="card-value">{{ state.last_heartbeat if state else '—' }}</div></div>
+  <div class="card"><div class="card-title">Threshold</div><div class="card-value">{{ threshold }} / {{ total }}</div></div>
+</div>
+<div class="panel">
+  <h2>Heartbeat</h2>
+  <p>Paste your Shamir shares (base64), one per line.</p>
+  <textarea id="shares" rows="6"></textarea>
+  <button id="hb-btn" type="button">Send Heartbeat</button>
+  <button id="disarm-btn" type="button" class="danger">Disarm</button>
+  <pre id="deadman-out"></pre>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById('hb-btn').addEventListener('click', async function() {
+  var shares = document.getElementById('shares').value.split('\n').map(function(s){return s.trim()}).filter(Boolean);
+  var r = await fetch('/ui/api/deadman/heartbeat', {
+    method: 'POST', credentials: 'include',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({shares: shares})
+  });
+  document.getElementById('deadman-out').textContent = JSON.stringify(await r.json(), null, 2);
+});
+document.getElementById('disarm-btn').addEventListener('click', async function() {
+  await fetch('/ui/api/deadman/disarm', {method:'POST', credentials:'include'});
+  location.reload();
+});
+</script>
+{% endblock %}

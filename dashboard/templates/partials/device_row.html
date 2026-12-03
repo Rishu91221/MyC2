@@ -1,0 +1,23 @@
+<table class="tbl">
+<thead>
+  <tr>
+    <th>Device ID</th><th>Status</th><th>Last seen</th>
+    <th>Protocol</th><th>Beacon</th><th>Ratchets</th><th></th>
+  </tr>
+</thead>
+<tbody>
+{% for d in devices %}
+  <tr>
+    <td><a href="{{ url_for('dashboard.device_detail', device_id=d.id) }}">{{ d.id }}</a></td>
+    <td><span class="pill {{ d.status }}">{{ d.status }}</span></td>
+    <td>{{ d.last_seen }}</td>
+    <td>{{ d.protocol_version }}</td>
+    <td>{{ d.beacon_interval }}s</td>
+    <td class="mono">{{ d.ratchet_srv2dev }}/{{ d.ratchet_dev2srv }}</td>
+    <td><a href="{{ url_for('dashboard.terminal', device_id=d.id) }}">terminal</a></td>
+  </tr>
+{% else %}
+  <tr><td colspan="7" class="empty">No devices</td></tr>
+{% endfor %}
+</tbody>
+</table>

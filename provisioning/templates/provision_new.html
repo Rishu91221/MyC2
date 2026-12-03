@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}New Device{% endblock %}
+{% block content %}
+<h1>Provision New Device</h1>
+<form method="post" action="{{ url_for('provisioning.provision_new') }}">
+  <label>Device ID
+    <input name="device_id" pattern="[A-Za-z0-9_\-]{8,64}" placeholder="device_abc123" required>
+  </label>
+  <label>Token TTL (hours)
+    <input name="ttl_hours" type="number" min="1" max="720" value="24">
+  </label>
+  <p>Public URL: <code>{{ public_url }}</code></p>
+  <button type="submit">Create</button>
+</form>
+{% endblock %}
